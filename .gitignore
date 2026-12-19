@@ -1,0 +1,15 @@
+node_modules/
+__pycache__/
+*.pyc
+*.csv
+*.log
+*.png
+x-timeline-filter-config-*.json
+x-timeline-filter-account-lists.json
+x-timeline-filter-keywords.json
+
+# Keep local developer credentials out of source control.
+.env
+.env.local
+*token*.txt
+*Token*.txt
