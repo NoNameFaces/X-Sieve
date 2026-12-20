@@ -2,6 +2,7 @@ import { norm, accountKey, download } from "./util.js";
 import { DEFAULTS, prefs09, advanced, advancedNumbers } from "./state.js";
 import { validTargets, groupTargets, readTargets, defaultCrypto, defaultFollow, legacyTargets } from "../rules/keywords.js";
 import { validSnapshot } from "../following/snapshot.js";
+import { registrationDefaults, validRegistration } from "../rules/registration.js";
 
 const configType='x-timeline-filter';
 const scopeNames={zhBlue:'中文正文 · 蓝V',blue:'全部蓝V',all:'全部账号'};
@@ -11,7 +12,7 @@ function exportConfig(dock, state, snapshot) {
   const settings=Object.fromEntries(configKeys.map(k=>[k,state.settings[k]]));
   const day=new Date().toISOString().slice(0,10);
   download('x-timeline-filter-config-'+day+'.json',{
-    type:configType,format:4,version:'2.2.1',exportedAt:new Date().toISOString(),
+    type:configType,format:4,version:'2.3.0',exportedAt:new Date().toISOString(),
     settings,dock,cryptoTargets:state.cryptoTargets,followBaitTargets:state.followBaitTargets,
     cryptoTerms:state.cryptoTerms,followBaitTerms:state.followBaitTerms,
     groups:state.groups,whitelist:state.whitelist,following:snapshot,accounts:state.accounts,
@@ -26,7 +27,12 @@ function parseConfig(text) {
   requireValid(object(data)&&data.type===configType&&[1,2,3,4].includes(data.format),'请使用整套配置备份');
   requireValid(object(data.settings),'设置项');
   const settings={};
+  const hasRegistration=Object.keys(registrationDefaults).some(k=>Object.hasOwn(data.settings,k));
   for(const key of configKeys){
+    if(!hasRegistration && Object.hasOwn(registrationDefaults,key)){
+      settings[key]=registrationDefaults[key];
+      continue;
+    }
     const v=['liveFollowing','reuseTimeline','earlyFilter'].includes(key) && !Object.hasOwn(data.settings,key)
       ? DEFAULTS.settings[key] : data.format<4 && Object.hasOwn(prefs09,key) ? prefs09[key] : data.format<3 && Object.hasOwn(advanced,key) && !Object.hasOwn(data.settings,key)
       ?advanced[key]:data.settings[key];
@@ -35,6 +41,7 @@ function parseConfig(text) {
   }
   requireValid(['auto','light','dark'].includes(settings.theme),'主题');
   requireValid(Object.hasOwn(scopeNames,settings.rateScope),'扫描范围');
+  requireValid(validRegistration(settings),'注册时间过滤');
   for(const [key,min,max] of [['xbangdanTopN',1,5000],['soundVolume',0,100],['topN',50,5000],['updateHours',1,168],['blueVRateLimit',1,1000000],
     ...advancedNumbers.map(([,key,,min,max])=>[key,min,max]),['scrapeDelayMs',250,60000]]){
     const v=settings[key];

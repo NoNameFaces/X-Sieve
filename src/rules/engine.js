@@ -2,6 +2,7 @@ import { exemption } from "./allowlist.js";
 import { checkLists } from "./lists.js";
 import { compileRules, checkField } from "./keywords.js";
 import { withinScope, checkRate } from "./rate.js";
+import { checkRegistration } from "./registration.js";
 
 // A pure decision. Only the queue may perform IO. All enabled bio groups share
 // one field; even an incomplete record may already justify a local match.
@@ -35,17 +36,21 @@ function createEngine(state, lists) {
 
     const blue = data.blueVerified ?? post.blue;
     const rate = opts.blueVRateEnabled;
-    // The selected scan scope also gates bio checks, as in 0.9.2.
-    if (rate ? !withinScope(opts.rateScope, blue, post.han)
-             : (!index.bio.size || (!blue && opts.blueOnlyProfiles))) return { reasons };
+    // Scan scope gates bio and volume, but registration applies independently.
+    const inScope = rate ? withinScope(opts.rateScope, blue, post.han) : (!opts.blueOnlyProfiles || blue);
+    const bio = inScope && index.bio.size;
+    const volume = inScope && rate;
+    if (!bio && !volume && !opts.registrationEnabled) return { reasons };
 
     const required = [];
-    if (index.bio.size) {
+    if (bio) {
       required.push('bio');
       checkField(index, 'bio', data.bio, reasons);
     }
-    if (rate) {
-      required.push('createdAt','statusesCount');
+    if (volume || opts.registrationEnabled) required.push('createdAt');
+    if (opts.registrationEnabled) checkRegistration(opts, data.createdAt, reasons, now);
+    if (volume) {
+      required.push('statusesCount');
       checkRate(opts, data, reasons, now);
     }
     const missing = required.filter(k => data[k] == null);

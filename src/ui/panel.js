@@ -10,6 +10,8 @@ import { currentUser } from "../following/worker.js";
 import { followKey, pendingKey } from "../following/snapshot.js";
 import { renderLogs } from "../timeline/logs.js";
 import { createResources, resourcesMarkup } from "./resources.js";
+import { registrationLabel } from "../rules/registration.js";
+import { registrationMarkup, syncRegistration, fillRegistration, readRegistration } from "./registration.js";
 
 function createUI(app) {
   const { state, save } = app.store;
@@ -28,6 +30,7 @@ function createUI(app) {
     whiteStats();showBudget();renderResources();
     $('group-count').textContent=(state.groups.length+2)+' 组';
     $('profile-stat').textContent=state.settings.blueVRateEnabled?scopeNames[state.settings.rateScope]:'关闭';
+    $('registration-stat').textContent=registrationLabel(state.settings);
     $('display-stat').textContent=state.settings.collapseInsteadOfRemove?'折叠':'隐藏';
     $('config-stat').textContent='JSON';
     $('update').disabled=app.boards.running;
@@ -47,8 +50,8 @@ function createUI(app) {
     const number=(key,text,min,max)=>`<label class="xtf-line"><span>${text}</span><input id="xtf-${key}" type="number" min="${min}" max="${max}" step="1"></label>`;
     const radio=(name,value,text)=>`<label class="xtf-radio"><input type="radio" name="xtf-${name}" value="${value}">${text}</label>`;
     panel.innerHTML=`
-      <header class="xtf-row"><div id="xtf-drag" title="拖动标题或图标，松手贴边"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M6 12h12M10 18h4"/></svg>时间线过滤</div>
-        <button id="xtf-min" aria-label="收起面板" title="收起">×</button></header>
+      <header id="xtf-header"><div id="xtf-drag" title="拖动标题或图标，松手贴边"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M6 12h12M10 18h4"/></svg>时间线过滤</div>
+        <button id="xtf-min" type="button" aria-label="收起面板" title="收起"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button></header>
       <div id="xtf-content">
         ${toggle('enabled','启用过滤')}
         ${section('rules','屏蔽词','group-count','M4 4h10l7 7-10 10-7-7z M9 9h.1',`
@@ -89,6 +92,7 @@ function createUI(app) {
             <small>简介查询也遵循所选范围。名单、昵称和正文仍对所有账号生效。</small>
           </div>
         `)}
+        ${section('registration','注册时间过滤','registration-stat','M4 5h16v16H4z M8 3v4 M16 3v4 M4 10h16 M8 15h3',registrationMarkup(toggle))}
         ${section('display','屏蔽方式','display-stat','M2 12Q12 -3 22 12Q12 27 2 12Z M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',`
           <fieldset aria-label="屏蔽方式">
             ${radio('display','fold','折叠，可展开查看')}
@@ -198,6 +202,7 @@ function createUI(app) {
     bind($('refilter'),'click','恢复屏蔽',restoreRules);
     function syncOptions(){
       syncTheme();
+      syncRegistration();
       $('live-hint').textContent = !$('reuse').checked
         ? '时间线复用已关闭，使用手填名单和手动同步的快照。'
         : $('live').checked ? '当前账号的明确关注状态优先于导入快照，未知时使用快照。下方人数只统计本地名单。'
@@ -247,6 +252,7 @@ function createUI(app) {
       refreshActor(true);
     });
     function fillSettings(){
+      fillRegistration(state.settings);
       for (const [id,k] of Object.entries(toggles)) $(id).checked=state.settings[k];
       for (const [id,k] of Object.entries(numbers)) $(id).value=state.settings[k];
       $('whitelist').value=state.whitelist.join('\n');
@@ -278,6 +284,7 @@ function createUI(app) {
       const message='用备份替换当前配置和全部名单？未保存的更改也会被替换。\n'+
         '屏蔽词 '+(values.groups.length+2)+' 组，白名单 '+values.whitelist.length+' 人，高频账号 '+Object.keys(values.accounts).length+' 人。\n'+
         '发帖量屏蔽：'+(opts.blueVRateEnabled?scopeNames[opts.rateScope]:'关闭')+'，'+
+        '注册时间过滤为「'+registrationLabel(opts)+'」，'+
         (opts.collapseInsteadOfRemove?'折叠可展开':'直接隐藏')+'。'+warning;
       if(!confirm(message+'\n'+followHint))return;
       // Write before switching the active rules. Preserve local history and rate-limit cooldowns.
@@ -304,6 +311,7 @@ function createUI(app) {
     });
     function apply(){
       const {settings,...terms}=readGroups();
+      Object.assign(settings,readRegistration(state.settings));
       settings.theme=choice('theme');
       settings.soundVolume=$('volume').valueAsNumber;
       settings.rateScope=choice('scope');

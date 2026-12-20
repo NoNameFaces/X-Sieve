@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         X Timeline Filter - BlueV Edition
 // @namespace    local.x.timeline.filter
-// @version      2.2.1
+// @version      2.3.0
 // @homepageURL  https://github.com/NoNameFaces/X-Sieve
 // @supportURL   https://github.com/NoNameFaces/X-Sieve/issues
 // @updateURL    https://raw.githubusercontent.com/NoNameFaces/X-Sieve/main/x-timeline-filter.meta.js
 // @downloadURL  https://raw.githubusercontent.com/NoNameFaces/X-Sieve/main/x-timeline-filter.user.js
-// @description  复用 X 时间线资料，按关键词、双榜单和日均发帖量过滤，自动放行已关注作者。
+// @description  复用 X 时间线资料，按关键词、双榜单、注册时间和日均发帖量过滤，自动放行已关注作者。
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @match        https://xbangdan.com/accounts/*
@@ -1453,10 +1453,88 @@ function checkField(rules,field,value,reasons) {
 return { compileRules, checkField, fieldNames, legacyTargets, validTargets, readTargets, groupTargets, defaultCrypto, defaultFollow };
 })();
 
+// src/rules/registration.js
+const _m17 = (() => {
+// Account creation only. The metadata layer normalizes author timestamps to ISO.
+const registrationDefaults = {
+  registrationEnabled: false, registrationMode: 'thisMonth',
+  registrationMonths: 1, registrationYears: 1, registrationDate: '', registrationTime: ''
+};
+const registrationModes = {
+  thisMonth: '本月注册', months: '近 N 个月注册', years: '近 N 年注册',
+  before: '自定义时间之前', after: '自定义时间之后'
+};
+const pad = n => String(n).padStart(2, '0');
+function localDate(d) {
+  return String(d.getFullYear()).padStart(4, '0') + '-' + pad(d.getMonth()+1) + '-' + pad(d.getDate());
+}
+function localTime(d) {
+  return pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+function validRegistration(opts) {
+  const {registrationEnabled: enabled, registrationMode: mode, registrationDate: date, registrationTime: time} = opts;
+  if (typeof enabled !== 'boolean' || typeof mode !== 'string' || !Object.hasOwn(registrationModes, mode)) return false;
+  if (![opts.registrationMonths, opts.registrationYears].every(n => Number.isSafeInteger(n) && n > 0)) return false;
+  if (typeof time !== 'string' || (time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time))) return false;
+  if (date === '') return !enabled || (mode !== 'before' && mode !== 'after');
+  if (typeof date !== 'string' || !/^\d{4}-\d\d-\d\d$/.test(date) || date.startsWith('0000')) return false;
+  // Parse as local time. A bare YYYY-MM-DD would be parsed as UTC.
+  const d = new Date(date + 'T' + (time || '00:00'));
+  return localDate(d) === date && (!time || localTime(d) === time);
+}
+function registrationLabel(opts) {
+  if (!opts.registrationEnabled) return '关闭';
+  switch (opts.registrationMode) {
+    case 'months': return '近 ' + opts.registrationMonths + ' 个月';
+    case 'years': return '近 ' + opts.registrationYears + ' 年';
+    case 'before': case 'after':
+      return opts.registrationDate + (opts.registrationTime ? ' ' + opts.registrationTime : '') +
+        (opts.registrationMode === 'before' ? ' 之前' : ' 之后');
+    default: return registrationModes.thisMonth;
+  }
+}
+
+// Count back in calendar months, clamping Mar 31 to Feb 28/29, not Mar 2/3.
+function monthsAgo(now, count) {
+  const start = new Date(now);
+  if (count > start.getFullYear() * 12) return -Infinity;
+  const month = start.getMonth() - count;
+  const last = new Date(start.getFullYear(), month+1, 0).getDate();
+  start.setMonth(month, Math.min(start.getDate(), last));
+  return start.getTime();
+}
+function checkRegistration(opts, createdAt, reasons, now) {
+  if (!opts.registrationEnabled || !createdAt) return;
+  const stamp = Date.parse(createdAt);
+  if (!Number.isFinite(stamp) || stamp > now) return;
+  const created = new Date(stamp);
+  const {registrationMode: mode, registrationDate: date, registrationTime: time} = opts;
+  let match = false;
+  if (mode === 'thisMonth') {
+    const today = new Date(now);
+    match = created.getFullYear() === today.getFullYear() && created.getMonth() === today.getMonth();
+  } else if (mode === 'months' || mode === 'years') {
+    match = stamp >= monthsAgo(now, mode === 'months' ? opts.registrationMonths : opts.registrationYears * 12);
+  } else if ((mode === 'before' || mode === 'after') && date) {
+    // No time means compare calendar dates, excluding the whole selected day.
+    const value = time ? stamp : localDate(created);
+    const cutoff = time ? Date.parse(date + 'T' + time) : date;
+    match = mode === 'before' ? value < cutoff : value > cutoff;
+  }
+  if (match) {
+    const seconds = (mode === 'before' || mode === 'after') && time ? ':' + pad(created.getSeconds()) : '';
+    reasons.push('注册于 ' + localDate(created) + ' ' + localTime(created) + seconds + '（' + registrationLabel(opts) + '）');
+  }
+}
+
+return { registrationDefaults, registrationModes, validRegistration, registrationLabel, checkRegistration };
+})();
+
 // src/core/state.js
 const _m15 = (() => {
 const { warn, setAlertPrefs } = _m5;
 const { validTargets, defaultCrypto, defaultFollow, legacyTargets, groupTargets } = _m16;
+const { registrationDefaults, validRegistration } = _m17;
 
 const KEY = 'xtf_v1_state';
 const advanced={
@@ -1488,6 +1566,7 @@ const DEFAULTS = {
     blueVRateEnabled: false,
     rateScope: 'zhBlue',
     blueVRateLimit: 30,
+    ...registrationDefaults,
     manualEnabled: true,
     cumulativeListEnabled: true,
     xbangdanListEnabled: true,
@@ -1528,6 +1607,10 @@ function openStore() {
   const state = Object.assign({}, DEFAULTS, raw);
   delete state._updating;delete state._xbangdanUpdating;
   state.settings = Object.assign({}, DEFAULTS.settings, state.settings || {});
+  if (!validRegistration(state.settings)) {
+    Object.assign(state.settings, registrationDefaults);
+    warn('注册时间过滤', Error('设置无效，已关闭该规则'));
+  }
   setAlertPrefs(state.settings);
   if(!['zhBlue','blue','all'].includes(raw.settings?.rateScope)){
     state.settings.rateScope=state.settings.blueVRateEnabled?'blue':'zhBlue';
@@ -1559,7 +1642,7 @@ return { KEY, advanced, advancedNumbers, prefs09, DEFAULTS, openStore };
 })();
 
 // src/core/metrics.js
-const _m17 = (() => {
+const _m18 = (() => {
 // Local to a tab, no tweet text, handle list or GM writes. Use a bounded
 // deduplication window so periodic DOM rescans do not inflate the totals.
 function createMetrics() {
@@ -1587,7 +1670,7 @@ return { createMetrics };
 })();
 
 // src/timeline/early.js
-const _m19 = (() => {
+const _m20 = (() => {
 // Only the tweet's own author and text may be paired. A nested quote can
 // get its own plan, but must never supply text to the outer card.
 function projectTweet(node) {
@@ -1655,9 +1738,9 @@ return { createEarlyFilter, projectTweet };
 })();
 
 // src/metadata/observe.js
-const _m18 = (() => {
+const _m19 = (() => {
 const { observeJSON } = _m12;
-const { projectTweet } = _m19;
+const { projectTweet } = _m20;
 const { extractUsers } = _m11;
 
 const reads = new Set([
@@ -1730,7 +1813,7 @@ return { observeResponses, route, classifyURL };
 })();
 
 // src/metadata/cache.js
-const _m20 = (() => {
+const _m21 = (() => {
 const { parseDate } = _m11;
 
 const profileKeys = ['bio', 'statusesCount', 'createdAt'];
@@ -1872,7 +1955,7 @@ return { createCache, relationTTL };
 })();
 
 // src/metadata/profile.js
-const _m22 = (() => {
+const _m23 = (() => {
 const { extractUsers } = _m11;
 
 // The fallback page can contain suggested accounts. Never pick the first
@@ -1904,12 +1987,12 @@ return { parseProfileHtml };
 })();
 
 // src/metadata/queue.js
-const _m21 = (() => {
+const _m22 = (() => {
 const { $ } = _m3;
 const { warn } = _m5;
 const { advanced, advancedNumbers } = _m15;
 const { gmRequest } = _m6;
-const { parseProfileHtml } = _m22;
+const { parseProfileHtml } = _m23;
 
 function createQueue(app) {
   const { state, save } = app.store;
@@ -2083,7 +2166,7 @@ return { createQueue };
 })();
 
 // src/rules/allowlist.js
-const _m25 = (() => {
+const _m26 = (() => {
 // Unknown is distinct from false. An explicit unfollow may supersede a snapshot,
 // but can never remove a user's manual exception.
 function exemption(key, lists, liveFollowing, useLive) {
@@ -2097,7 +2180,7 @@ return { exemption };
 })();
 
 // src/rules/lists.js
-const _m26 = (() => {
+const _m27 = (() => {
 function checkLists(opts, account, reasons) {
   if(opts.manualEnabled && account?.manual) reasons.push('手动导入名单');
   if (opts.cumulativeListEnabled && account?.xbluev) reasons.push('xbluev 累计名单');
@@ -2108,7 +2191,7 @@ return { checkLists };
 })();
 
 // src/rules/rate.js
-const _m27 = (() => {
+const _m28 = (() => {
 function withinScope(mode,blue,han) {
   return mode==='all' || (blue && (mode==='blue' || (mode==='zhBlue' && han)));
 }
@@ -2124,11 +2207,12 @@ return { withinScope, checkRate };
 })();
 
 // src/rules/engine.js
-const _m24 = (() => {
-const { exemption } = _m25;
-const { checkLists } = _m26;
+const _m25 = (() => {
+const { exemption } = _m26;
+const { checkLists } = _m27;
 const { compileRules, checkField } = _m16;
-const { withinScope, checkRate } = _m27;
+const { withinScope, checkRate } = _m28;
+const { checkRegistration } = _m17;
 
 // A pure decision. Only the queue may perform IO. All enabled bio groups share
 // one field; even an incomplete record may already justify a local match.
@@ -2162,17 +2246,21 @@ function createEngine(state, lists) {
 
     const blue = data.blueVerified ?? post.blue;
     const rate = opts.blueVRateEnabled;
-    // The selected scan scope also gates bio checks, as in 0.9.2.
-    if (rate ? !withinScope(opts.rateScope, blue, post.han)
-             : (!index.bio.size || (!blue && opts.blueOnlyProfiles))) return { reasons };
+    // Scan scope gates bio and volume, but registration applies independently.
+    const inScope = rate ? withinScope(opts.rateScope, blue, post.han) : (!opts.blueOnlyProfiles || blue);
+    const bio = inScope && index.bio.size;
+    const volume = inScope && rate;
+    if (!bio && !volume && !opts.registrationEnabled) return { reasons };
 
     const required = [];
-    if (index.bio.size) {
+    if (bio) {
       required.push('bio');
       checkField(index, 'bio', data.bio, reasons);
     }
-    if (rate) {
-      required.push('createdAt','statusesCount');
+    if (volume || opts.registrationEnabled) required.push('createdAt');
+    if (opts.registrationEnabled) checkRegistration(opts, data.createdAt, reasons, now);
+    if (volume) {
+      required.push('statusesCount');
       checkRate(opts, data, reasons, now);
     }
     const missing = required.filter(k => data[k] == null);
@@ -2190,7 +2278,7 @@ return { createEngine };
 })();
 
 // src/timeline/logs.js
-const _m28 = (() => {
+const _m29 = (() => {
 // Group posts from the same DOM batch into one storage write and one redraw.
 let scheduled = false;
 function flushSoon({ state, save }) {
@@ -2242,7 +2330,7 @@ return { addFilterLog, renderLogs };
 })();
 
 // src/timeline/dom.js
-const _m29 = (() => {
+const _m30 = (() => {
 const { accountKey } = _m3;
 
 function ownTextNode(article) {
@@ -2296,14 +2384,14 @@ return { ownTextNode, hasChineseBody, getAuthor, postInfo };
 })();
 
 // src/timeline/controller.js
-const _m23 = (() => {
-const { createEarlyFilter } = _m19;
+const _m24 = (() => {
+const { createEarlyFilter } = _m20;
 const { accountKey } = _m3;
 const { warn } = _m5;
 const { note } = _m8;
-const { createEngine } = _m24;
-const { addFilterLog } = _m28;
-const { hasChineseBody, getAuthor, postInfo } = _m29;
+const { createEngine } = _m25;
+const { addFilterLog } = _m29;
+const { hasChineseBody, getAuthor, postInfo } = _m30;
 
 function createTimeline(app) {
   const { state } = app.store;
@@ -2565,11 +2653,12 @@ return { createTimeline };
 })();
 
 // src/core/config.js
-const _m31 = (() => {
+const _m32 = (() => {
 const { norm, accountKey, download } = _m3;
 const { DEFAULTS, prefs09, advanced, advancedNumbers } = _m15;
 const { validTargets, groupTargets, readTargets, defaultCrypto, defaultFollow, legacyTargets } = _m16;
 const { validSnapshot } = _m13;
+const { registrationDefaults, validRegistration } = _m17;
 
 const configType='x-timeline-filter';
 const scopeNames={zhBlue:'中文正文 · 蓝V',blue:'全部蓝V',all:'全部账号'};
@@ -2579,7 +2668,7 @@ function exportConfig(dock, state, snapshot) {
   const settings=Object.fromEntries(configKeys.map(k=>[k,state.settings[k]]));
   const day=new Date().toISOString().slice(0,10);
   download('x-timeline-filter-config-'+day+'.json',{
-    type:configType,format:4,version:'2.2.1',exportedAt:new Date().toISOString(),
+    type:configType,format:4,version:'2.3.0',exportedAt:new Date().toISOString(),
     settings,dock,cryptoTargets:state.cryptoTargets,followBaitTargets:state.followBaitTargets,
     cryptoTerms:state.cryptoTerms,followBaitTerms:state.followBaitTerms,
     groups:state.groups,whitelist:state.whitelist,following:snapshot,accounts:state.accounts,
@@ -2594,7 +2683,12 @@ function parseConfig(text) {
   requireValid(object(data)&&data.type===configType&&[1,2,3,4].includes(data.format),'请使用整套配置备份');
   requireValid(object(data.settings),'设置项');
   const settings={};
+  const hasRegistration=Object.keys(registrationDefaults).some(k=>Object.hasOwn(data.settings,k));
   for(const key of configKeys){
+    if(!hasRegistration && Object.hasOwn(registrationDefaults,key)){
+      settings[key]=registrationDefaults[key];
+      continue;
+    }
     const v=['liveFollowing','reuseTimeline','earlyFilter'].includes(key) && !Object.hasOwn(data.settings,key)
       ? DEFAULTS.settings[key] : data.format<4 && Object.hasOwn(prefs09,key) ? prefs09[key] : data.format<3 && Object.hasOwn(advanced,key) && !Object.hasOwn(data.settings,key)
       ?advanced[key]:data.settings[key];
@@ -2603,6 +2697,7 @@ function parseConfig(text) {
   }
   requireValid(['auto','light','dark'].includes(settings.theme),'主题');
   requireValid(Object.hasOwn(scopeNames,settings.rateScope),'扫描范围');
+  requireValid(validRegistration(settings),'注册时间过滤');
   for(const [key,min,max] of [['xbangdanTopN',1,5000],['soundVolume',0,100],['topN',50,5000],['updateHours',1,168],['blueVRateLimit',1,1000000],
     ...advancedNumbers.map(([,key,,min,max])=>[key,min,max]),['scrapeDelayMs',250,60000]]){
     const v=settings[key];
@@ -2666,7 +2761,7 @@ return { exportConfig, parseConfig, scopeNames, rateWarning };
 })();
 
 // src/ui/theme.js
-const _m32 = (() => {
+const _m33 = (() => {
 function createTheme(state) {
   // Prefer X's rendered canvas (including its dim palette), then the browser preference.
   function pageTheme(){
@@ -2702,7 +2797,7 @@ return { createTheme };
 })();
 
 // src/ui/keywords.js
-const _m33 = (() => {
+const _m34 = (() => {
 const { $, norm, parseTerms, download } = _m3;
 const { bind } = _m8;
 const { fieldNames, groupTargets, readTargets } = _m16;
@@ -2830,7 +2925,7 @@ return { createEditor };
 })();
 
 // src/ui/dock.js
-const _m34 = (() => {
+const _m35 = (() => {
 const { $ } = _m3;
 const { warn } = _m5;
 
@@ -2934,7 +3029,7 @@ return { dockKey, wireDock };
 })();
 
 // src/ui/resources.js
-const _m35 = (() => {
+const _m36 = (() => {
 const { $ } = _m3;
 const { bind, note } = _m8;
 
@@ -3018,20 +3113,106 @@ function createResources(app) {
 return { resourcesMarkup, createResources };
 })();
 
+// src/ui/registration.js
+const _m37 = (() => {
+const { $ } = _m3;
+const { note } = _m8;
+const { registrationModes, validRegistration } = _m17;
+
+function registrationMarkup(toggle) {
+  const options = Object.entries(registrationModes).map(([value,label]) =>
+    '<option value="' + value + '">' + label + '</option>').join('');
+  return toggle('reg-enabled','启用注册时间过滤') + `
+    <div id="xtf-reg-options" hidden>
+      <label for="xtf-reg-mode">要屏蔽的注册时间范围</label>
+      <select id="xtf-reg-mode">${options}</select>
+      <label class="xtf-line" hidden><span>最近几个月</span>
+        <input id="xtf-reg-months" type="number" min="1" step="1" required></label>
+      <label class="xtf-line" hidden><span>最近几年</span>
+        <input id="xtf-reg-years" type="number" min="1" step="1" required></label>
+      <div id="xtf-reg-custom" hidden>
+        <label>日期<input id="xtf-reg-date" type="date" required></label>
+        <label>时间（可选）<input id="xtf-reg-time" type="time" step="60"></label>
+      </div>
+      <small id="xtf-reg-hint"></small>
+      <small>适用于蓝V和普通账号，白名单优先。注册时间缺失时按高级设置的限额补查，查不到就跳过此规则。</small>
+    </div>`;
+}
+
+function syncRegistration() {
+  const enabled = $('reg-enabled').checked;
+  const mode = $('reg-mode').value;
+  const custom = mode === 'before' || mode === 'after';
+  $('reg-options').hidden = !enabled;
+  $('reg-mode').disabled = !enabled;
+  for (const unit of ['months','years']) {
+    const field = $('reg-'+unit);
+    field.disabled = field.parentElement.hidden = !enabled || mode !== unit;
+  }
+  $('reg-custom').hidden = $('reg-date').disabled = $('reg-time').disabled = !enabled || !custom;
+  $('reg-hint').textContent = custom
+    ? '按本地时间比较。只填日期时不含当天，填写时间后不含指定时刻。'
+    : mode === 'thisMonth' ? '从本地时间本月 1 日零点算到现在。'
+    : '从现在往前推算，包含起点。遇到没有对应日期的月份，按当月最后一天算。';
+}
+function fillRegistration(opts) {
+  $('reg-enabled').checked = opts.registrationEnabled;
+  $('reg-mode').value = opts.registrationMode;
+  $('reg-months').value = opts.registrationMonths;
+  $('reg-years').value = opts.registrationYears;
+  $('reg-date').value = opts.registrationDate;
+  $('reg-time').value = opts.registrationTime;
+}
+function readRegistration(previous) {
+  function invalid(field, message) {
+    $('registration').open = true;
+    field.focus();
+    note(message);
+    throw Error(message);
+  }
+  function count(unit, fallback) {
+    const field = $('reg-'+unit);
+    if (Number.isSafeInteger(field.valueAsNumber) && field.valueAsNumber > 0) return field.valueAsNumber;
+    if (!field.disabled) invalid(field, (unit === 'months' ? '月数' : '年数') + '请填写正整数');
+    field.value = fallback;
+    return fallback;
+  }
+  const date = $('reg-date'), time = $('reg-time');
+  if (!date.disabled && !date.validity.valid) invalid(date, '请选择有效的注册日期');
+  if (!time.disabled && !time.validity.valid) invalid(time, '请填写完整的时和分，或清空时间');
+  const values = {
+    registrationEnabled: $('reg-enabled').checked, registrationMode: $('reg-mode').value,
+    registrationMonths: count('months', previous.registrationMonths),
+    registrationYears: count('years', previous.registrationYears),
+    registrationDate: date.value, registrationTime: time.value
+  };
+  if (!validRegistration(values)) {
+    if (!date.disabled) invalid(date, '请选择有效的本地日期和时间');
+    values.registrationDate = date.value = previous.registrationDate;
+    values.registrationTime = time.value = previous.registrationTime;
+  }
+  return values;
+}
+
+return { registrationMarkup, syncRegistration, fillRegistration, readRegistration };
+})();
+
 // src/ui/panel.js
-const _m30 = (() => {
+const _m31 = (() => {
 const { $, parseTerms, download } = _m3;
 const { setAlertPrefs, primeAudio, chime, listenAudio, errors } = _m5;
 const { KEY, advanced, advancedNumbers, prefs09 } = _m15;
-const { scopeNames, rateWarning, exportConfig, parseConfig } = _m31;
+const { scopeNames, rateWarning, exportConfig, parseConfig } = _m32;
 const { note, bind, clearNote } = _m8;
-const { createTheme } = _m32;
-const { createEditor } = _m33;
-const { dockKey, wireDock } = _m34;
+const { createTheme } = _m33;
+const { createEditor } = _m34;
+const { dockKey, wireDock } = _m35;
 const { currentUser } = _m9;
 const { followKey, pendingKey } = _m13;
-const { renderLogs } = _m28;
-const { createResources, resourcesMarkup } = _m35;
+const { renderLogs } = _m29;
+const { createResources, resourcesMarkup } = _m36;
+const { registrationLabel } = _m17;
+const { registrationMarkup, syncRegistration, fillRegistration, readRegistration } = _m37;
 
 function createUI(app) {
   const { state, save } = app.store;
@@ -3050,6 +3231,7 @@ function createUI(app) {
     whiteStats();showBudget();renderResources();
     $('group-count').textContent=(state.groups.length+2)+' 组';
     $('profile-stat').textContent=state.settings.blueVRateEnabled?scopeNames[state.settings.rateScope]:'关闭';
+    $('registration-stat').textContent=registrationLabel(state.settings);
     $('display-stat').textContent=state.settings.collapseInsteadOfRemove?'折叠':'隐藏';
     $('config-stat').textContent='JSON';
     $('update').disabled=app.boards.running;
@@ -3069,8 +3251,8 @@ function createUI(app) {
     const number=(key,text,min,max)=>`<label class="xtf-line"><span>${text}</span><input id="xtf-${key}" type="number" min="${min}" max="${max}" step="1"></label>`;
     const radio=(name,value,text)=>`<label class="xtf-radio"><input type="radio" name="xtf-${name}" value="${value}">${text}</label>`;
     panel.innerHTML=`
-      <header class="xtf-row"><div id="xtf-drag" title="拖动标题或图标，松手贴边"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M6 12h12M10 18h4"/></svg>时间线过滤</div>
-        <button id="xtf-min" aria-label="收起面板" title="收起">×</button></header>
+      <header id="xtf-header"><div id="xtf-drag" title="拖动标题或图标，松手贴边"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M6 12h12M10 18h4"/></svg>时间线过滤</div>
+        <button id="xtf-min" type="button" aria-label="收起面板" title="收起"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button></header>
       <div id="xtf-content">
         ${toggle('enabled','启用过滤')}
         ${section('rules','屏蔽词','group-count','M4 4h10l7 7-10 10-7-7z M9 9h.1',`
@@ -3111,6 +3293,7 @@ function createUI(app) {
             <small>简介查询也遵循所选范围。名单、昵称和正文仍对所有账号生效。</small>
           </div>
         `)}
+        ${section('registration','注册时间过滤','registration-stat','M4 5h16v16H4z M8 3v4 M16 3v4 M4 10h16 M8 15h3',registrationMarkup(toggle))}
         ${section('display','屏蔽方式','display-stat','M2 12Q12 -3 22 12Q12 27 2 12Z M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',`
           <fieldset aria-label="屏蔽方式">
             ${radio('display','fold','折叠，可展开查看')}
@@ -3220,6 +3403,7 @@ function createUI(app) {
     bind($('refilter'),'click','恢复屏蔽',restoreRules);
     function syncOptions(){
       syncTheme();
+      syncRegistration();
       $('live-hint').textContent = !$('reuse').checked
         ? '时间线复用已关闭，使用手填名单和手动同步的快照。'
         : $('live').checked ? '当前账号的明确关注状态优先于导入快照，未知时使用快照。下方人数只统计本地名单。'
@@ -3269,6 +3453,7 @@ function createUI(app) {
       refreshActor(true);
     });
     function fillSettings(){
+      fillRegistration(state.settings);
       for (const [id,k] of Object.entries(toggles)) $(id).checked=state.settings[k];
       for (const [id,k] of Object.entries(numbers)) $(id).value=state.settings[k];
       $('whitelist').value=state.whitelist.join('\n');
@@ -3300,6 +3485,7 @@ function createUI(app) {
       const message='用备份替换当前配置和全部名单？未保存的更改也会被替换。\n'+
         '屏蔽词 '+(values.groups.length+2)+' 组，白名单 '+values.whitelist.length+' 人，高频账号 '+Object.keys(values.accounts).length+' 人。\n'+
         '发帖量屏蔽：'+(opts.blueVRateEnabled?scopeNames[opts.rateScope]:'关闭')+'，'+
+        '注册时间过滤为「'+registrationLabel(opts)+'」，'+
         (opts.collapseInsteadOfRemove?'折叠可展开':'直接隐藏')+'。'+warning;
       if(!confirm(message+'\n'+followHint))return;
       // Write before switching the active rules. Preserve local history and rate-limit cooldowns.
@@ -3326,6 +3512,7 @@ function createUI(app) {
     });
     function apply(){
       const {settings,...terms}=readGroups();
+      Object.assign(settings,readRegistration(state.settings));
       settings.theme=choice('theme');
       settings.soundVolume=$('volume').valueAsNumber;
       settings.rateScope=choice('scope');
@@ -3378,7 +3565,7 @@ return { createUI };
 })();
 
 // src/ui/panel.css
-const _m36 = (() => {
+const _m38 = (() => {
 const css = `
 #xtf-panel,#xtf-logo-button{position:fixed;z-index:99999;color:#e7e9ea;background:#000;
   border:1px solid #2f3336;border-radius:20px;box-shadow:0 8px 38px #0008,0 0 14px #ffffff14;
@@ -3391,9 +3578,10 @@ const css = `
   display:flex;align-items:center;justify-content:space-between;gap:9px}
 #xtf-panel header,#xtf-panel footer{flex:none;padding:12px 16px}
 #xtf-panel header{border-bottom:1px solid #24282c}
+#xtf-panel #xtf-header{display:grid;grid-template-columns:minmax(0,1fr) 32px;gap:9px;align-items:center;direction:ltr}
 #xtf-panel footer{border-top:1px solid #24282c}
 #xtf-panel #xtf-content{overflow:auto;overscroll-behavior:contain;padding:0 15px 12px}
-#xtf-panel #xtf-drag{font-weight:750;font-size:18px;flex:1;justify-content:start;padding:4px 0}
+#xtf-panel #xtf-drag{font-weight:750;font-size:18px;min-width:0;white-space:nowrap;overflow:hidden;justify-content:start;padding:4px 0}
 #xtf-panel svg{width:19px;height:19px;flex:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none}
 #xtf-panel #xtf-drag svg{width:24px;height:24px;color:#1d9bf0;stroke-width:2.3}
 #xtf-panel .xtf-line{padding:9px 0;cursor:pointer}
@@ -3423,10 +3611,18 @@ const css = `
 #xtf-panel .xtf-radio:has(:checked){color:#63c1ff}
 #xtf-panel input[type=radio]{appearance:auto;accent-color:#1d9bf0;width:17px;height:17px;margin:0;flex:none;cursor:pointer}
 #xtf-panel #xtf-rate-warning{font-size:13px;color:#ffd38a;background:#322515;padding:10px;margin:8px 0;border-radius:10px}
-#xtf-panel input:where(:not([type=checkbox]):not([type=radio]):not([type=range])),#xtf-panel textarea{
+#xtf-panel input:where(:not([type=checkbox]):not([type=radio]):not([type=range])),#xtf-panel textarea,#xtf-panel select{
   display:block;background:#080a0b;border:1px solid #374149;border-radius:9px;padding:8px 9px;
   margin:7px 0;width:100%;font-size:13px;line-height:1.5}
 #xtf-panel input[type=number]{width:83px;margin:0}
+#xtf-panel #xtf-registration summary{white-space:nowrap}
+#xtf-panel #xtf-registration-stat{min-width:0;white-space:normal;word-break:keep-all;overflow-wrap:anywhere;text-align:right;text-wrap:balance}
+#xtf-panel #xtf-reg-options{margin-top:5px;font-size:13px}
+#xtf-panel #xtf-reg-mode{cursor:pointer}
+#xtf-panel #xtf-reg-custom{display:flex;flex-wrap:wrap;gap:0 8px}
+#xtf-panel #xtf-reg-custom label{flex:1 1 auto;min-width:0}
+#xtf-panel #xtf-reg-custom input{min-width:0}
+#xtf-panel #xtf-reg-hint{margin:5px 0}
 #xtf-panel .xtf-targets{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:5px 0 10px}
 #xtf-panel .xtf-targets label{display:flex;align-items:center;justify-content:center;gap:6px;border:1px solid #30373d;
   background:#0a0c0e;border-radius:10px;padding:8px 0;cursor:pointer;font-size:13px;color:#a5b1bd}
@@ -3446,7 +3642,11 @@ const css = `
 #xtf-panel button:hover{background:#ffffff10}
 #xtf-panel button:disabled{opacity:.55;cursor:wait}
 #xtf-panel :focus-visible,#xtf-logo-button:focus-visible{outline:2px solid #1d9bf0;outline-offset:-2px}
-#xtf-panel #xtf-min,#xtf-panel #xtf-add{width:30px;height:30px;padding:0;font-size:21px;border:0}
+#xtf-panel #xtf-min{display:grid;place-items:center;place-content:center;justify-self:end;
+  width:32px;height:32px;min-width:0;min-height:0;margin:0;padding:0;border:0;position:static;
+  appearance:none;transform:none;line-height:0}
+#xtf-panel #xtf-min svg{display:block;width:18px;height:18px;stroke-width:2.25;pointer-events:none}
+#xtf-panel #xtf-add{width:30px;height:30px;padding:0;font-size:21px;border:0}
 #xtf-panel #xtf-add{display:grid;place-items:center;line-height:1;color:#49aff4;background:#1d9bf01c}
 #xtf-panel #xtf-save{color:white;background:#148bdc;border:none;padding:10px 19px;font-size:14px}
 #xtf-panel #xtf-save:hover{background:#107ac5}
@@ -3507,7 +3707,7 @@ html[data-xtf-theme=light] #xtf-panel .xtf-group{background:white}
 html[data-xtf-theme=light] #xtf-panel :is(.xtf-muted,small,time,legend,#xtf-note){color:#536471}
 html[data-xtf-theme=light] #xtf-panel :is(fieldset,button){border-color:#cfd9de}
 html[data-xtf-theme=light] #xtf-panel :is(button,summary):hover{background:#0f14190b}
-html[data-xtf-theme=light] #xtf-panel :is(textarea,input[type=text],input[type=number]){background:white;border-color:#cfd9de;color:#0f1419}
+html[data-xtf-theme=light] #xtf-panel :is(textarea,select,input[type=text],input[type=number],input[type=date],input[type=time]){background:white;border-color:#cfd9de;color:#0f1419}
 html[data-xtf-theme=light] #xtf-panel .xtf-theme{background:#e7edf0}
 html[data-xtf-theme=light] #xtf-panel .xtf-theme label:has(:checked){background:white;color:#006ba5;box-shadow:0 1px 4px #0f141920}
 html[data-xtf-theme=light] #xtf-panel .xtf-targets label{background:white;border-color:#cfd9de;color:#536471}
@@ -3546,13 +3746,13 @@ const { createFollowing } = _m13;
 const { $ } = _m3;
 const { openStore } = _m15;
 const { readErrors, warn } = _m5;
-const { createMetrics } = _m17;
-const { observeResponses } = _m18;
-const { createCache } = _m20;
-const { createQueue } = _m21;
-const { createTimeline } = _m23;
-const { createUI } = _m30;
-const { css } = _m36;
+const { createMetrics } = _m18;
+const { observeResponses } = _m19;
+const { createCache } = _m21;
+const { createQueue } = _m22;
+const { createTimeline } = _m24;
+const { createUI } = _m31;
+const { css } = _m38;
 
 function main(popupReader) {
   if (location.hostname === 'xbangdan.com') return runRankWorker();

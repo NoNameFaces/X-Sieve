@@ -1,5 +1,6 @@
 import { warn, setAlertPrefs } from "./alerts.js";
 import { validTargets, defaultCrypto, defaultFollow, legacyTargets, groupTargets } from "../rules/keywords.js";
+import { registrationDefaults, validRegistration } from "../rules/registration.js";
 
 const KEY = 'xtf_v1_state';
 const advanced={
@@ -31,6 +32,7 @@ const DEFAULTS = {
     blueVRateEnabled: false,
     rateScope: 'zhBlue',
     blueVRateLimit: 30,
+    ...registrationDefaults,
     manualEnabled: true,
     cumulativeListEnabled: true,
     xbangdanListEnabled: true,
@@ -71,6 +73,10 @@ function openStore() {
   const state = Object.assign({}, DEFAULTS, raw);
   delete state._updating;delete state._xbangdanUpdating;
   state.settings = Object.assign({}, DEFAULTS.settings, state.settings || {});
+  if (!validRegistration(state.settings)) {
+    Object.assign(state.settings, registrationDefaults);
+    warn('注册时间过滤', Error('设置无效，已关闭该规则'));
+  }
   setAlertPrefs(state.settings);
   if(!['zhBlue','blue','all'].includes(raw.settings?.rateScope)){
     state.settings.rateScope=state.settings.blueVRateEnabled?'blue':'zhBlue';
