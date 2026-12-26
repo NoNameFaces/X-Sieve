@@ -143,7 +143,7 @@ function createQueue(app) {
         state.profileFailCache[job.key] = Date.now() + 6*3600000;
         metrics.count('partial');
       } else delete state.profileFailCache[job.key];
-      save();
+      save('profiles');
     } catch (e) {
       if (!job) { dropWaiting(); warn('主页队列',e); return; }
       metrics.count('failed');
@@ -158,7 +158,7 @@ function createQueue(app) {
         } catch (err) { warn('记录冷却',err); }
         warn('主页查询','HTTP 429，已暂停主页查询至 '+new Date(state.profilePauseUntil).toLocaleTimeString());
       } else warn('主页查询',e);
-      save();
+      save('profiles');
     } finally {
       if (job) {
         discard(job);

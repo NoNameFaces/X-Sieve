@@ -215,7 +215,7 @@ def run(browser):
     ]}}
     deliver(page,response)
     assert not requests(page)
-    assert not page.evaluate('store.xtf_v1_state.filterLogs?.length')
+    assert not page.evaluate('store.xtf_filter_logs_v1?.length')
     result=frame(page,"""post('partial',201,'');post('followed',203,'互关');post('normal',204);
         document.querySelector('#p201 time').parentNode.setAttribute('role','link');
         post('late',205);post('notprefetched',202,'');
@@ -226,7 +226,7 @@ def run(browser):
     assert frame(page,"document.querySelector('#p205 [data-testid=tweetText]').textContent='互关'")[3]
     assert not frame(page,"document.querySelector('#p201 [data-testid=tweetText]').textContent='updated'")[0]
     assert not requests(page)
-    assert 'prefetched' not in page.evaluate('store.xtf_v1_state.filterLogs.map(x=>x.username)')
+    assert 'prefetched' not in page.evaluate('store.xtf_filter_logs_v1.map(x=>x.username)')
     page.close()
     print('PASS API plan before body, profile cache, delayed text, live follow, quote and ID checks, no prefetch I/O')
 
@@ -254,7 +254,7 @@ def run(browser):
     assert page.inner_text('#xtf-m-requests')=='0'
     assert page.inner_text('#xtf-m-homeResponses')=='1'
     assert '100.0%' in page.inner_text('#xtf-m-ready')
-    assert not page.evaluate("JSON.stringify(store.xtf_v1_state.profileCache).includes('u1')")
+    assert not page.evaluate("JSON.stringify(store.xtf_v1_state.profileCache ?? {}).includes('u1')")
     if os.getenv('XTF_SCREENSHOT'):
         page.locator('#xtf-resources').scroll_into_view_if_needed()
         page.locator('#xtf-panel').screenshot(path=os.environ['XTF_SCREENSHOT'])

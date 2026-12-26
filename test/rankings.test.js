@@ -207,7 +207,7 @@ test('a configuration replacement cancels delayed and in-flight work',async()=>{
   assert.equal(c.requests.length,0);
 });
 
-test('another tab saving a log cannot undo the durable page or reset its interval',async t=>{
+test('another tab saving settings cannot undo the durable page or reset its interval',async t=>{
   const data=new Map([[KEY,{settings:{...DEFAULTS.settings,topN:50},rank041:true}]]);
   globalThis.GM_getValue=(key,value)=>structuredClone(data.get(key)??value);
   globalThis.GM_setValue=(key,value)=>data.set(key,structuredClone(value));
@@ -218,7 +218,6 @@ test('another tab saving a log cannot undo the durable page or reset its interva
   },{pause:async()=>{},parseBlue:x=>x,request:async url=>url===rankURL ? reply([['a',3,7]]) : blue(50)});
   const first=run(a), second=run(b);
   await Promise.all([first.refresh(),first.refresh()]);
-  b.state.filterLogs.push({test:true});
   assert.equal(b.save(),true);
   assert.equal(Object.keys(data.get(KEY).accounts).length,51);
   assert.deepEqual(b.state.boardStats,a.state.boardStats);

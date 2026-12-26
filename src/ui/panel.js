@@ -8,7 +8,6 @@ import { createEditor } from "./keywords.js";
 import { dockKey, wireDock } from "./dock.js";
 import { currentUser } from "../following/worker.js";
 import { followKey, pendingKey } from "../following/snapshot.js";
-import { renderLogs } from "../timeline/logs.js";
 import { createResources, resourcesMarkup } from "./resources.js";
 import { registrationLabel } from "../rules/registration.js";
 import { registrationMarkup, syncRegistration, fillRegistration, readRegistration } from "./registration.js";
@@ -143,7 +142,7 @@ function createUI(app) {
           <details id="xtf-follow-view"><summary>查看已导入的关注账号</summary><textarea id="xtf-follow-list" readonly aria-label="关注白名单"></textarea></details>
         `)}
         ${section('history','屏蔽日志','log-count','M4 4v6h6 M4 10a9 9 0 1 1 1 7 M12 7v5l3 2',`
-          <small>仅显示最近 5 条，完整导出最多 500 条。</small>
+          <small>同一帖子只记首次屏蔽时间。显示最近 5 条，最多导出 500 条。本页最近屏蔽时间见「资源统计」。</small>
           <div id="xtf-logs" tabindex="0"></div>
           <div class="xtf-actions"><button id="xtf-export-logs">导出全部</button><button id="xtf-clear-logs">清空屏蔽日志</button></div>
 
@@ -280,7 +279,7 @@ function createUI(app) {
       $('volume').value=state.settings.soundVolume;
       choose('scope',state.settings.rateScope);
       choose('display',state.settings.collapseInsteadOfRemove?'fold':'hide');
-      syncOptions();pace();showGroups(state);renderStats();renderLogs(state);
+      syncOptions();pace();showGroups(state);renderStats();app.store.logs.refresh();
     }
     fillSettings();trackTheme();listenAudio();bindResources();
     bind($('config-export'),'click','导出配置',()=>{
@@ -367,13 +366,17 @@ function createUI(app) {
     });
     bind($('export'),'click','导出名单',()=>download('x-timeline-filter-account-lists.json',{
       accounts:state.accounts,legacyXbangdan:state.legacyXbangdan,exportedAt:new Date().toISOString()}));
+    const syncLogs = () => { if ($('history')?.open && !document.hidden) app.store.logs.refresh(); };
+    bind($('history'),'toggle','读取屏蔽日志',syncLogs);
+    document.addEventListener('visibilitychange',syncLogs);
+    window.addEventListener('focus',syncLogs);
     bind($('export-logs'),'click','导出屏蔽日志',()=>download('x-timeline-filter-logs.csv',[
       ['time','username','displayName','reasons','snippet','tweetId'],
-      ...state.filterLogs.map(x=>[new Date(x.time).toISOString(),x.username,x.displayName,(x.reasons||[]).join('; '),x.snippet,x.tweetId?'id:'+x.tweetId:''])]));
+      ...app.store.logs.refresh().map(x=>[new Date(x.time).toISOString(),x.username,x.displayName,(x.reasons||[]).join('; '),x.snippet,x.tweetId?'id:'+x.tweetId:''])]));
     bind($('export-errors'),'click','导出报错日志',()=>download('x-timeline-filter-errors.csv',[
       ['time','source','message'],...errors.map(x=>[x.time,x.where,x.message])]));
     bind($('clear-logs'),'click','清空屏蔽日志',()=>{
-      if(confirm('清空全部屏蔽日志？')){state.filterLogs=[];save();renderLogs(state)}
+      if(confirm('清空全部屏蔽日志？'))return app.store.logs.clear();
     });
   }
   return { renderStats, createPanel, syncTheme, renderResources };

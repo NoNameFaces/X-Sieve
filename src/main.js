@@ -9,6 +9,7 @@ import { observeResponses } from "./metadata/observe.js";
 import { createCache } from "./metadata/cache.js";
 import { createQueue } from "./metadata/queue.js";
 import { createTimeline } from "./timeline/controller.js";
+import { cards } from "./timeline/dom.js";
 import { createUI } from "./ui/panel.js";
 import { css } from "./ui/panel.css";
 
@@ -80,9 +81,12 @@ function main(popupReader) {
 
   function start() {
     if (launchFollowWorker(followReader)) return;
-    GM_addStyle(css);
+    try { GM_addStyle(css); } catch (e) { warn('加载样式',e); }
     try { app.following.readActor(); } catch (e) { warn('读取关注白名单',e); }
-    app.ui.createPanel();
+    // Neither the settings panel nor a network job is a prerequisite for filtering.
+    try { app.timeline.watch(); } catch (e) { warn('监听时间线',e); }
+    try { app.timeline.scan(); } catch (e) { warn('扫描时间线',e); }
+    try { app.ui.createPanel(); } catch (e) { warn('加载面板',e); }
     started = true;
     let tick = 0, lastUrl = location.href;
     setInterval(() => {
@@ -97,8 +101,6 @@ function main(popupReader) {
         setTimeout(() => app.timeline.scan(),500);
       }
     },1000);
-    app.timeline.scan();
-    app.timeline.watch();
     if (state.settings.enabled) app.boards.refresh();
     setInterval(() => { if (state.settings.enabled) app.boards.refresh(); },1800000);
   }
@@ -109,7 +111,7 @@ function main(popupReader) {
   let booted = false;
   function ready() {
     if (booted || !document.body) return;
-    if (document.readyState === 'loading' && !document.querySelector('article[data-testid="tweet"]')) return;
+    if (document.readyState === 'loading' && !document.querySelector(cards)) return;
     booted = true;
     boot.disconnect();
     document.removeEventListener('DOMContentLoaded',ready);

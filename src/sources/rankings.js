@@ -78,7 +78,7 @@ function createRankings(app, { request = gmRequest, pause = delay, random = Math
       } else {
         state[spec.result] = '失败 · '+reason+'，保留旧名单';
       }
-      const ok = save(true);
+      const ok = save('boards');
       token = state.boardToken;
       return ok !== false;
     }
@@ -215,7 +215,7 @@ function createRankings(app, { request = gmRequest, pause = delay, random = Math
     if(!confirm('合并 '+touched.size+' 个账号，新增 '+newCount+' 个？已有记录会保留。'+
       (skippedLegacy?'旧版 X榜单默认榜将跳过。':'')))return;
     state.accounts=next;
-    const saved=save(true);
+    const saved=save('boards');
     renderStats();
     reprocessTimeline();
     if(saved)note('已合并，新增 '+newCount+' 个账号');

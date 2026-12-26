@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Timeline Filter - BlueV Edition
 // @namespace    local.x.timeline.filter
-// @version      2.4.0
+// @version      2.4.1
 // @homepageURL  https://github.com/NoNameFaces/X-Sieve
 // @supportURL   https://github.com/NoNameFaces/X-Sieve/issues
 // @updateURL    https://raw.githubusercontent.com/NoNameFaces/X-Sieve/main/x-timeline-filter.meta.js
@@ -425,7 +425,7 @@ function createRankings(app, { request = gmRequest, pause = delay, random = Math
       } else {
         state[spec.result] = '失败 · '+reason+'，保留旧名单';
       }
-      const ok = save(true);
+      const ok = save('boards');
       token = state.boardToken;
       return ok !== false;
     }
@@ -562,7 +562,7 @@ function createRankings(app, { request = gmRequest, pause = delay, random = Math
     if(!confirm('合并 '+touched.size+' 个账号，新增 '+newCount+' 个？已有记录会保留。'+
       (skippedLegacy?'旧版 X榜单默认榜将跳过。':'')))return;
     state.accounts=next;
-    const saved=save(true);
+    const saved=save('boards');
     renderStats();
     reprocessTimeline();
     if(saved)note('已合并，新增 '+newCount+' 个账号');
@@ -1579,20 +1579,130 @@ function checkRegistration(opts, createdAt, reasons, now) {
 return { registrationDefaults, registrationModes, validRegistration, registrationLabel, checkRegistration };
 })();
 
+// src/timeline/logs.js
+const _m19 = (() => {
+const { warn } = _m4;
+
+// Only the log writer touches this key. A board checkpoint in another tab
+// (even a failed request) must never save a stale snapshot of the history.
+const logKey = 'xtf_filter_logs_v1';
+function validLogs(rows) {
+  if (!Array.isArray(rows)) return [];
+  return rows.filter(x => x && Number.isFinite(x.time) && Math.abs(x.time) < 8640000000000000 &&
+    typeof x.username === 'string' && Array.isArray(x.reasons) && x.reasons.every(r => typeof r === 'string') &&
+    ['snippet','displayName','fingerprint','tweetId'].every(k => x[k] == null || typeof x[k] === 'string')).slice(0,500);
+}
+function mergeLog(rows,entry,stamp) {
+  const {tweetId,fingerprint,time,reasons} = entry;
+  const old = rows.find(x => tweetId && x.tweetId ? tweetId === x.tweetId :
+    fingerprint && x.fingerprint === fingerprint && (stamp || Math.abs(time-x.time) < 300000));
+  if (old) {
+    const merged = [...new Set([...old.reasons,...reasons])];
+    if (merged.length === old.reasons.length && (old.tweetId || !tweetId)) return false;
+    old.tweetId ||= tweetId;
+    old.reasons = merged;
+  } else {
+    rows.unshift(entry);
+    if (rows.length > 500) rows.length = 500;
+  }
+  return true;
+}
+function createLogs(legacy) {
+  let rows = validLogs(legacy);
+  let pending = [];
+  const read = () => validLogs(GM_getValue(logKey,legacy || []));
+  function refresh() {
+    try { rows = read(); }
+    catch (e) { warn('读取屏蔽日志',e); }
+    renderLogs(rows);
+    return rows;
+  }
+  // Serialize the short read/merge/write only. Never wait for a ranking fetch.
+  function locked(fn) {
+    const locks = globalThis.navigator?.locks;
+    return locks?.request ? locks.request(logKey,fn) : Promise.resolve().then(fn);
+  }
+  async function flush() {
+    const batch = pending;
+    pending = [];
+    let latest;
+    try {
+      await locked(() => {
+        latest = read();
+        let changed = false;
+        for (const {entry,stamp} of batch) {
+          if (mergeLog(latest,entry,stamp)) changed = true;
+        }
+        if (changed) GM_setValue(logKey,latest);
+        rows = latest;
+      });
+    } catch (e) {
+      for (const {entry,stamp} of batch) mergeLog(rows,entry,stamp);
+      warn('保存屏蔽日志失败，本页仍继续过滤',e);
+    }
+    renderLogs(rows);
+  }
+  function add(author,reasons,article,info) {
+    const {tweetId,body,fingerprint,stamp} = info;
+    const entry = {time:Date.now(),tweetId,fingerprint,username:author.handle,displayName:author.displayName||'',
+      reasons:[...new Set(reasons)],snippet:(body||article.innerText||'').replace(/\s+/g,' ').trim().slice(0,240)};
+    if (!pending.length) queueMicrotask(flush);
+    pending.push({entry,stamp});
+  }
+  async function clear() {
+    await locked(() => {
+      GM_setValue(logKey,[]);
+      rows = [];
+    });
+    renderLogs(rows);
+  }
+  return { add, refresh, clear };
+}
+
+function renderLogs(rows) {
+  const host = document.getElementById('xtf-logs');
+  const count = document.getElementById('xtf-log-count');
+  if (!host || !count) return;
+  count.textContent = rows.length+' 条';
+  host.replaceChildren();
+  for (const item of rows.slice(0,5)) {
+    const row = document.createElement('div'); row.className = 'xtf-log';
+    const time = document.createElement('time'); time.textContent = new Date(item.time).toLocaleString();
+    const who = document.createElement('b'); who.textContent = ` @${item.username}`;
+    const why = document.createElement('div'); why.textContent = `命中：${item.reasons.join('；')}`;
+    const snippet = document.createElement('div'); snippet.className = 'xtf-muted'; snippet.textContent = item.snippet || '';
+    row.append(time,who,why,snippet); host.appendChild(row);
+  }
+  if (!rows.length) host.textContent = '暂无过滤记录';
+}
+
+return { logKey, validLogs, mergeLog, createLogs };
+})();
+
 // src/core/state.js
 const _m16 = (() => {
 const { warn, setAlertPrefs } = _m4;
 const { validTargets, defaultCrypto, defaultFollow, legacyTargets, groupTargets } = _m17;
 const { registrationDefaults, validRegistration } = _m18;
 const { readBoardStats } = _m8;
+const { logKey, validLogs, createLogs } = _m19;
 
 const KEY = 'xtf_v1_state';
 const boardTokenKey = 'xtf_boards_revision';
 const boardKeys = ['accounts','boardStats','boardHold','lastSuccessfulUpdate','lastXbangdanUpdate',
-  'lastUpdateAdded','lastUpdateResult','lastXbangdanResult','boardToken','rank041'];
+  'lastUpdateAdded','lastUpdateResult','lastXbangdanResult','boardToken','rank041','legacyXbangdan'];
+const profileKeys = ['profileCache','profileFailCache','profilePauseUntil'];
 
-// A long paginated refresh can overlap log/cache saves in other X tabs.
-// Publish a small change marker so they don't write an old list over a new page.
+// Background work owns only these fields. In particular a slow or failed
+// board refresh must not undo a change to the master switch in another tab.
+function patchLatest(state,keys) {
+  const latest = GM_getValue(KEY,null);
+  if (latest == null) return { ...state };
+  if (typeof latest !== 'object' || Array.isArray(latest)) throw Error('数据格式异常，未写入');
+  const next = { ...latest };
+  for (const key of keys) next[key] = state[key];
+  return next;
+}
 function writeBoardState(data) {
   data.boardToken = crypto.randomUUID();
   GM_setValue(KEY,data);
@@ -1657,7 +1767,6 @@ const DEFAULTS = {
   lastSuccessfulUpdate: 0,
   lastUpdateResult: '尚未更新',
   lastUpdateAdded: 0,
-  filterLogs: [],
   profilePauseUntil: 0,
   profileFailCache: {}
 };
@@ -1665,6 +1774,17 @@ function openStore() {
   let raw;
   try{raw=GM_getValue(KEY,{});if(!raw||typeof raw!=='object'||Array.isArray(raw))throw Error('数据格式异常')}
   catch(e){warn('读取设置失败，停止运行以保护数据',e);return}
+  // Copy first. A present, empty log is an intentional clear, not a request
+  // to restore an older tab's history.
+  if (Object.hasOwn(raw,'filterLogs')) {
+    try {
+      if (GM_getValue(logKey,null) === null) GM_setValue(logKey,validLogs(raw.filterLogs));
+      const { filterLogs, ...rest } = raw;
+      GM_setValue(KEY,rest);
+      raw = rest;
+    } catch (e) { warn('迁移屏蔽日志失败，本页仍继续过滤',e); }
+  }
+  const logs = createLogs(raw.filterLogs);
   const state = Object.assign({}, DEFAULTS, raw);
   delete state._updating;delete state._xbangdanUpdating;
   state.settings = Object.assign({}, DEFAULTS.settings, state.settings || {});
@@ -1688,7 +1808,6 @@ function openStore() {
   state.xbangdanAccounts = state.xbangdanAccounts || {};
   state.lastXbangdanUpdate = Number(state.lastXbangdanUpdate) || 0;
   state.profileCache = state.profileCache || {};
-  state.filterLogs = Array.isArray(state.filterLogs) ? state.filterLogs : [];
   state.profilePauseUntil = Number(state.profilePauseUntil) || 0;
   state.profileFailCache = Object.assign(Object.create(null), state.profileFailCache);
   for (const [key, until] of Object.entries(state.profileFailCache)) {
@@ -1707,10 +1826,17 @@ function openStore() {
     state.accounts = Object.assign(Object.create(null),latest.accounts);
     return true;
   }
-  function save(boardsChanged = false) {
+  function save(scope = 'settings') {
     try {
-      if (boardsChanged) writeBoardState(state);
-      else {
+      if (scope === 'boards') {
+        const next = patchLatest(state,boardKeys);
+        delete next.cumulativeAccounts;
+        delete next.xbangdanAccounts;
+        writeBoardState(next);
+        state.boardToken = next.boardToken;
+      } else if (scope === 'profiles') {
+        GM_setValue(KEY,patchLatest(state,profileKeys));
+      } else {
         syncBoards();
         GM_setValue(KEY,state);
       }
@@ -1720,14 +1846,14 @@ function openStore() {
       return false;
     }
   }
-  return { state, save, syncBoards, revision: 0 };
+  return { state, logs, save, syncBoards, revision: 0 };
 }
 
 return { KEY, writeBoardState, advanced, advancedNumbers, prefs09, DEFAULTS, openStore };
 })();
 
 // src/core/metrics.js
-const _m19 = (() => {
+const _m20 = (() => {
 // Local to a tab, no tweet text, handle list or GM writes. Use a bounded
 // deduplication window so periodic DOM rescans do not inflate the totals.
 function createMetrics() {
@@ -1755,7 +1881,7 @@ return { createMetrics };
 })();
 
 // src/timeline/early.js
-const _m21 = (() => {
+const _m22 = (() => {
 // Only the tweet's own author and text may be paired. A nested quote can
 // get its own plan, but must never supply text to the outer card.
 function projectTweet(node) {
@@ -1823,9 +1949,9 @@ return { createEarlyFilter, projectTweet };
 })();
 
 // src/metadata/observe.js
-const _m20 = (() => {
+const _m21 = (() => {
 const { observeJSON } = _m13;
-const { projectTweet } = _m21;
+const { projectTweet } = _m22;
 const { extractUsers } = _m12;
 
 const reads = new Set([
@@ -1898,7 +2024,7 @@ return { observeResponses, route, classifyURL };
 })();
 
 // src/metadata/cache.js
-const _m22 = (() => {
+const _m23 = (() => {
 const { parseDate } = _m12;
 
 const profileKeys = ['bio', 'statusesCount', 'createdAt'];
@@ -2040,7 +2166,7 @@ return { createCache, relationTTL };
 })();
 
 // src/metadata/profile.js
-const _m24 = (() => {
+const _m25 = (() => {
 const { extractUsers } = _m12;
 
 // The fallback page can contain suggested accounts. Never pick the first
@@ -2072,12 +2198,12 @@ return { parseProfileHtml };
 })();
 
 // src/metadata/queue.js
-const _m23 = (() => {
+const _m24 = (() => {
 const { $ } = _m3;
 const { warn } = _m4;
 const { advanced, advancedNumbers } = _m16;
 const { gmRequest } = _m5;
-const { parseProfileHtml } = _m24;
+const { parseProfileHtml } = _m25;
 
 function createQueue(app) {
   const { state, save } = app.store;
@@ -2218,7 +2344,7 @@ function createQueue(app) {
         state.profileFailCache[job.key] = Date.now() + 6*3600000;
         metrics.count('partial');
       } else delete state.profileFailCache[job.key];
-      save();
+      save('profiles');
     } catch (e) {
       if (!job) { dropWaiting(); warn('主页队列',e); return; }
       metrics.count('failed');
@@ -2233,7 +2359,7 @@ function createQueue(app) {
         } catch (err) { warn('记录冷却',err); }
         warn('主页查询','HTTP 429，已暂停主页查询至 '+new Date(state.profilePauseUntil).toLocaleTimeString());
       } else warn('主页查询',e);
-      save();
+      save('profiles');
     } finally {
       if (job) {
         discard(job);
@@ -2251,7 +2377,7 @@ return { createQueue };
 })();
 
 // src/rules/allowlist.js
-const _m27 = (() => {
+const _m28 = (() => {
 // Unknown is distinct from false. An explicit unfollow may supersede a snapshot,
 // but can never remove a user's manual exception.
 function exemption(key, lists, liveFollowing, useLive) {
@@ -2265,7 +2391,7 @@ return { exemption };
 })();
 
 // src/rules/lists.js
-const _m28 = (() => {
+const _m29 = (() => {
 function checkLists(opts, account, reasons) {
   if(opts.manualEnabled && account?.manual) reasons.push('手动导入名单');
   if (opts.cumulativeListEnabled && account?.xbluev) reasons.push('xbluev 累计名单');
@@ -2276,7 +2402,7 @@ return { checkLists };
 })();
 
 // src/rules/rate.js
-const _m29 = (() => {
+const _m30 = (() => {
 function withinScope(mode,blue,han) {
   return mode==='all' || (blue && (mode==='blue' || (mode==='zhBlue' && han)));
 }
@@ -2292,11 +2418,11 @@ return { withinScope, checkRate };
 })();
 
 // src/rules/engine.js
-const _m26 = (() => {
-const { exemption } = _m27;
-const { checkLists } = _m28;
+const _m27 = (() => {
+const { exemption } = _m28;
+const { checkLists } = _m29;
 const { compileRules, checkField } = _m17;
-const { withinScope, checkRate } = _m29;
+const { withinScope, checkRate } = _m30;
 const { checkRegistration } = _m18;
 
 // A pure decision. Only the queue may perform IO. All enabled bio groups share
@@ -2362,121 +2488,109 @@ function createEngine(state, lists) {
 return { createEngine };
 })();
 
-// src/timeline/logs.js
-const _m30 = (() => {
-// Group posts from the same DOM batch into one storage write and one redraw.
-let scheduled = false;
-function flushSoon({ state, save }) {
-  if (scheduled) return;
-  scheduled = true;
-  queueMicrotask(() => {
-    scheduled = false;
-    save();
-    renderLogs(state);
-  });
-}
-
-function addFilterLog(store, author, reasons, article, info) {
-  const { state } = store;
-  const {tweetId,body,fingerprint,stamp}=info;
-  const now=Date.now();
-  const old=state.filterLogs.find(x=>tweetId&&x.tweetId?tweetId===x.tweetId:
-    fingerprint&&x.fingerprint===fingerprint&&(stamp||now-x.time<300000));
-  if(old){
-    const merged=[...new Set([...old.reasons,...reasons])];
-    if(merged.length!==old.reasons.length||(!old.tweetId&&tweetId)){
-      old.tweetId ||= tweetId;old.reasons=merged;flushSoon(store);
-    }
-    return;
-  }
-  const entry={time:now,tweetId,fingerprint,username:author.handle,displayName:author.displayName||'',reasons:[...new Set(reasons)],snippet:(body||article.innerText||'').replace(/\s+/g,' ').trim().slice(0,240)};
-  state.filterLogs.unshift(entry);
-  if (state.filterLogs.length > 500) state.filterLogs.length = 500;
-  flushSoon(store);
-}
-function renderLogs(state) {
-  const host = document.getElementById('xtf-logs');
-  const count = document.getElementById('xtf-log-count');
-  if (!host || !count) return;
-  count.textContent = state.filterLogs.length+' 条';
-  host.replaceChildren();
-  for (const item of state.filterLogs.slice(0, 5)) {
-    const row = document.createElement('div'); row.className = 'xtf-log';
-    const time = document.createElement('time'); time.textContent = new Date(item.time).toLocaleString();
-    const who = document.createElement('b'); who.textContent = ` @${item.username}`;
-    const why = document.createElement('div'); why.textContent = `命中：${(item.reasons || []).join('；')}`;
-    const snippet = document.createElement('div'); snippet.className = 'xtf-muted'; snippet.textContent = item.snippet || '';
-    row.append(time, who, why, snippet); host.appendChild(row);
-  }
-  if (!state.filterLogs.length) host.textContent = '暂无过滤记录';
-}
-
-return { addFilterLog, renderLogs };
-})();
-
 // src/timeline/dom.js
 const _m31 = (() => {
 const { accountKey } = _m3;
 
+// X may keep the semantic article but drop the test id, or vice versa.
+// A timeline cell can also be the post itself. Never select a cell around
+// a regular article or group multiple posts under one fallback card.
+const primary = 'article,[role="article"],[data-testid="tweet"]';
+const cards = primary+',[data-testid="cellInnerDiv"]';
+function isCard(node) {
+  return node.matches(primary) || (!node.querySelector(primary) && !!node.querySelector('a[href*="/status/"] time'));
+}
+const headers = '[data-testid="User-Name"],[data-testid="UserName"]';
+const quotes = '[data-testid="quoteTweet"],blockquote,[role="link"]:not(a)';
+function belongsTo(article, node) {
+  if (node.closest(cards) !== article) return false;
+  const quote = node.closest(quotes);
+  return !quote || quote === article || !article.contains(quote);
+}
 function ownTextNode(article) {
-  for(const text of article.querySelectorAll('[data-testid="tweetText"]')){
-    if(text.closest('article')!==article)continue;
-    const quote=text.closest('[data-testid="quoteTweet"],[role="link"],blockquote');
-    if(quote && quote!==article && article.contains(quote))continue;
-    return text;
+  for (const text of article.querySelectorAll('[data-testid="tweetText"]')) {
+    if (belongsTo(article,text)) return text;
+  }
+  // Some layouts retain the language and direction but omit tweetText.
+  for (const text of article.querySelectorAll('div[lang][dir="auto"]')) {
+    if (belongsTo(article,text) && !text.closest(headers+',a,[data-testid="card.wrapper"]')) return text;
   }
   return null;
 }
 function hasChineseBody(article) {
   return /\p{Script=Han}/u.test(ownTextNode(article)?.textContent||'');
 }
+function localPath(link) {
+  try {
+    const u = new URL(link.getAttribute('href'),location.origin);
+    if (u.protocol === 'https:' && /^(?:(?:www|mobile)\.)?(?:x|twitter)\.com$/i.test(u.hostname)) return u.pathname;
+  } catch { /* Ignore malformed links in partially rendered cards. */ }
+  return '';
+}
+function profileHandle(root) {
+  if (!root) return '';
+  for (const link of root.querySelectorAll('a[href]')) {
+    const h = localPath(link).match(/^\/(\w{1,15})\/?$/)?.[1];
+    if (h && !/^(i|search|home|explore|notifications|messages)$/i.test(h)) return h;
+  }
+  return '';
+}
+function permalink(article, header) {
+  let result;
+  for (const a of article.querySelectorAll('a[href*="/status/"]')) {
+    if (!belongsTo(article,a) || a.closest('[data-testid="tweetText"],div[lang][dir="auto"],[data-testid="card.wrapper"]')) continue;
+    const time = a.querySelector('time');
+    if (!time && !header?.contains(a)) continue;
+    const match = localPath(a).match(/^\/(\w{1,15})\/status\/(\d{1,24})\/?$/);
+    if (match && match[1].toLowerCase() !== 'i') {
+      if (result && result.tweetId !== match[2]) return null;
+      result = { handle:match[1], tweetId:match[2], stamp:time?.dateTime || '' };
+    }
+  }
+  return result;
+}
 function getAuthor(article) {
-  const userName = [...article.querySelectorAll('[data-testid="User-Name"]')].find(node => {
-    const quote = node.closest('[data-testid="quoteTweet"],blockquote,[role="link"]');
-    return node.closest('article') === article && (!quote || quote === article || !article.contains(quote));
-  });
-  if (!userName) return null;
-  const links = [...userName.querySelectorAll('a[href]')];
-  const profileLink = links.find(a => {
-    const p = new URL(a.href, location.origin).pathname.split('/').filter(Boolean);
-    return p.length === 1 && /^[A-Za-z0-9_]{1,15}$/.test(p[0]) && !['i','search','home','explore','notifications','messages'].includes(p[0]);
-  });
-  if (!profileLink) return null;
-  const handle = decodeURIComponent(new URL(profileLink.href).pathname.split('/')[1] || '');
-  const displayName = (userName.textContent || '').split('@')[0].trim();
-  const blue = !!userName.querySelector('[data-testid="icon-verified"],svg[aria-label*="Verified"],[aria-label*="Verified account"],[data-testid*="verified"]');
-  return { handle, displayName, blue };
+  if (article.parentElement?.closest(primary) && article.closest(quotes)) return null;
+  if (article.closest('[data-testid="quoteTweet"],blockquote')) return null;
+  const userName = [...article.querySelectorAll(headers)].find(n => belongsTo(article,n));
+  const link = permalink(article,userName);
+  if (!link && !article.matches(primary)) return null;
+  if (!link && article.dataset.testid !== 'tweet' && !(userName && ownTextNode(article))) return null;
+  // Prefer a profile explicitly attached to the header. Never infer a user
+  // from body mentions, display text, links inside quotes or external URLs.
+  let handle = profileHandle(userName) || link?.handle;
+  if (!handle) {
+    const avatar = [...article.querySelectorAll('[data-testid="Tweet-User-Avatar"],[data-testid^="UserAvatar-Container-"]')].find(n => belongsTo(article,n));
+    handle = profileHandle(avatar);
+  }
+  if (!handle) return null;
+  const displayName = (userName?.textContent || '').split('@')[0].trim();
+  const blue = !!userName?.querySelector('[data-testid="icon-verified"],svg[aria-label*="Verified"],[aria-label*="Verified account"],[data-testid*="verified"]');
+  return { handle, displayName, blue, link:link && accountKey(link.handle) === accountKey(handle) ? link : null };
 }
 function postInfo(article, author) {
   const handle = accountKey(author.handle);
-  let tweetId = '';
-  for (const a of article.querySelectorAll('[data-testid="User-Name"] a[href*="/status/"],a[href*="/status/"]:has(time)')) {
-    const quote = a.parentElement.closest('[data-testid="quoteTweet"],blockquote,[role="link"]');
-    if (a.closest('article') !== article || (quote && quote !== article && article.contains(quote))) continue;
-    const m = new URL(a.href,location.origin).pathname.match(/^\/(\w+)\/status\/(\d+)/);
-    if (m && accountKey(m[1])===handle) { tweetId=m[2]; break; }
-  }
+  const tweetId = author.link?.tweetId || '';
   const node = ownTextNode(article);
   const body = node?.textContent || node?.innerText || '';
-  const stamp = article.querySelector('time')?.dateTime || '';
+  const stamp = author.link?.stamp || [...article.querySelectorAll('time')].find(t => belongsTo(article,t))?.dateTime || '';
   const text = body.normalize('NFKC').replace(/(显示更多|Show more)\s*$/i,'').replace(/[\s\u200b-\u200d]/g,'');
   const fingerprint = text||stamp ? JSON.stringify([handle,stamp,text]) : '';
   const id = tweetId ? 'id:'+tweetId : stamp ? handle+'@'+stamp : fingerprint;
   return {id, tweetId, fingerprint, body, handle, stamp};
 }
 
-return { ownTextNode, hasChineseBody, getAuthor, postInfo };
+return { cards, isCard, ownTextNode, hasChineseBody, getAuthor, postInfo };
 })();
 
 // src/timeline/controller.js
-const _m25 = (() => {
-const { createEarlyFilter } = _m21;
+const _m26 = (() => {
+const { createEarlyFilter } = _m22;
 const { accountKey } = _m3;
 const { warn } = _m4;
 const { note } = _m9;
-const { createEngine } = _m26;
-const { addFilterLog } = _m30;
-const { hasChineseBody, getAuthor, postInfo } = _m31;
+const { createEngine } = _m27;
+const { cards, isCard, hasChineseBody, getAuthor, postInfo } = _m31;
 
 function createTimeline(app) {
   const { state } = app.store;
@@ -2508,14 +2622,14 @@ function createTimeline(app) {
   }
   function revealLoaded(){
     let count=0;
-    for(const article of document.querySelectorAll('article[data-testid="tweet"]')){
+    for(const article of document.querySelectorAll(cards)){
       if(revealOne(article,articles.get(article)))count++;
     }
     note(count?'已展开 '+count+' 条':'暂无可展开的帖子');
   }
   function restoreRules(){
     revealed.clear();
-    for(const article of document.querySelectorAll('article[data-testid="tweet"]')){
+    for(const article of document.querySelectorAll(cards)){
       const rec=articles.get(article);
       if(rec)rec.open=false;
     }
@@ -2529,9 +2643,20 @@ function createTimeline(app) {
     if (state.settings.collapseInsteadOfRemove) {
       const bar = document.createElement('div');
       bar.className = 'xtf-placeholder';
-      bar.innerHTML = '<div class="xtf-placeholder-head"><b>已过滤一条帖子</b><span class="xtf-reasons"></span></div><button type="button" class="xtf-expand">展开查看</button>';
-      bar.querySelector('.xtf-reasons').textContent = reasons.join('、');
-      bar.querySelector('button').onclick = event => {
+      const head = document.createElement('div');
+      head.className = 'xtf-placeholder-head';
+      const label = document.createElement('b');
+      label.textContent = '已过滤一条帖子';
+      const why = document.createElement('span');
+      why.className = 'xtf-reasons';
+      why.textContent = reasons.join('、');
+      head.append(label,why);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'xtf-expand';
+      button.textContent = '展开查看';
+      bar.append(head,button);
+      button.onclick = event => {
         event.preventDefault();
         event.stopPropagation();
         // The original card is still mounted. Opening it needs no timeline scan.
@@ -2585,7 +2710,7 @@ function createTimeline(app) {
       batchScheduled = false;
       try {
         app.queue.prune(pending);
-        for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
+        for (const article of document.querySelectorAll(cards)) {
           const rec = articles.get(article);
           if (rec && pending.has(rec.handle)) evaluateArticle(article,true);
         }
@@ -2596,16 +2721,19 @@ function createTimeline(app) {
     else setTimeout(flush,20);
   }
 
-  function evaluateArticle(article,force = false,localOnly = false) {
-    try { return checkArticle(article,force,localOnly); } catch (e) { warn('过滤推文',e); }
+  function evaluateArticle(article,force = false,localOnly = false,sample) {
+    try { return checkArticle(article,force,localOnly,sample); } catch (e) { warn('过滤推文',e); }
   }
-  function checkArticle(article,force,localOnly) {
-    if (!(article instanceof HTMLElement) || !article.isConnected) return;
+  function checkArticle(article,force,localOnly,sample) {
+    if (article.nodeType !== 1 || !article.isConnected) return;
     let record=articles.get(article);
     if (!state.settings.enabled) {restore(article,record); return}
+    if (!isCard(article)) {restore(article,record); return}
+    if (sample) sample.total++;
     const author=getAuthor(article);
     if (!author?.handle) {restore(article,record); return}
     const info=postInfo(article,author);
+    if (sample) sample.recognized++;
     // A partially rendered tweet may receive its permalink after the user opens it.
     let previousMetric;
     if(record && !record.tweetId && info.tweetId && record.handle===info.handle &&
@@ -2626,8 +2754,9 @@ function createTimeline(app) {
       if (record.hidden) restore(article,record);
       return;
     }
-    const broken = record.hidden && state.settings.collapseInsteadOfRemove &&
-      (!record.placeholder?.isConnected || record.placeholder.nextElementSibling!==article);
+    const broken = record.hidden && (article.style.display !== 'none' ||
+      (state.settings.collapseInsteadOfRemove &&
+       (!record.placeholder?.isConnected || record.placeholder.nextElementSibling!==article)));
     if (!force && !broken && Date.now()-record.checked < 5000) return;
     record.checked = Date.now();
     const result = decision(article,author,info);
@@ -2644,12 +2773,16 @@ function createTimeline(app) {
     const label = reasons.join('、');
     if (record.hidden && (broken || !reasons.length || record.label !== label)) restore(article,record);
     if (reasons.length) {
-      metrics.once('filtered',record.metricId);
       if (!record.hidden) {
-        if (localOnly) metrics.once('early',record.metricId);
         record.label = label;
-        addFilterLog(app.store,author,reasons,article,info);
         hide(article,record,reasons);
+        if (!record.hidden) return;
+        if (localOnly) metrics.once('early',record.metricId);
+        if (metrics.once('filtered',record.metricId)) status.lastHit = Date.now();
+        try { app.store.logs.add(author,reasons,article,info); }
+        catch (e) { warn('记录屏蔽日志',e); }
+      } else {
+        metrics.once('filtered',record.metricId);
       }
     } else if (result.needsRequest) {
       // A partly constructed card must never create extra profile traffic.
@@ -2662,18 +2795,25 @@ function createTimeline(app) {
     early.clear();
     decide = createEngine(state,app.following);
     app.queue.dropWaiting();
-    for(const article of document.querySelectorAll('article[data-testid="tweet"]')){
+    for(const article of document.querySelectorAll(cards)){
       const record=articles.get(article);
       restore(article,record);
       if(!record?.open) articles.delete(article);
     }
     scan();
   }
-  function scan(root = document) {
-    root.querySelectorAll?.('article[data-testid="tweet"]').forEach(a => evaluateArticle(a));
-    if (root.matches?.('article[data-testid="tweet"]')) evaluateArticle(root);
+  const status = { time:0, total:0, recognized:0, lastHit:0 };
+  function scan() {
+    const loaded = document.querySelectorAll(cards);
+    Object.assign(status,{ time:Date.now(), total:0, recognized:0 });
+    for (const article of loaded) evaluateArticle(article,false,false,status);
   }
   function watch() {
+    // Keep the periodic pass independent of the DOM observer and the settings UI.
+    const revisit = () => { if (state.settings.enabled) scan(); };
+    setInterval(revisit,2500);
+    window.addEventListener('pageshow',event => { if (event.persisted) revisit(); });
+    document.addEventListener('visibilitychange',() => { if (!document.hidden) revisit(); });
     // Scan appended or recycled cards; the safety scan also handles TTL expiry.
     // X may append a child inside an existing article, or recycle an existing
     // article node while virtualizing the timeline. Scan both added subtrees
@@ -2685,7 +2825,7 @@ function createTimeline(app) {
       for (const m of mutations) {
         const target = m.target && (m.target.nodeType === 1 ? m.target : m.target.parentElement);
         if (target?.closest?.('#xtf-panel')) continue;
-        const ownerArticle = target?.closest?.('article[data-testid="tweet"]');
+        const ownerArticle = target?.closest?.(cards);
         if (ownerArticle) {
           const record=articles.get(ownerArticle);
           if(record)record.checked=0;
@@ -2699,8 +2839,8 @@ function createTimeline(app) {
         }
         for (const n of m.addedNodes || []) {
           if (n.nodeType !== 1) continue;
-          if (n.matches?.('article[data-testid="tweet"]')) dirtyArticles.add(n);
-          n.querySelectorAll?.('article[data-testid="tweet"]').forEach(a => dirtyArticles.add(a));
+          if (n.matches?.(cards)) dirtyArticles.add(n);
+          n.querySelectorAll?.(cards).forEach(a => dirtyArticles.add(a));
         }
       }
       if (!dirtyArticles.size || !state.settings.enabled) return;
@@ -2723,15 +2863,9 @@ function createTimeline(app) {
         },120);
       }
     });
-    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes:true, attributeFilter:["href","data-testid"] });
-
-    // Safety net for X's virtualized timeline: periodically revisit loaded
-    // articles. Per-article throttling prevents excessive profile requests.
-    setInterval(() => {
-      if (state.settings.enabled) scan();
-    }, 2500);
+    observer.observe(document, { childList: true, subtree: true, characterData: true, attributes:true, attributeFilter:["href","data-testid","role"] });
   }
-  return { scan, watch, prepare, changed, stillNeeds, reprocessTimeline, revealLoaded, restoreRules };
+  return { scan, watch, status, prepare, changed, stillNeeds, reprocessTimeline, revealLoaded, restoreRules };
 }
 
 return { createTimeline };
@@ -2754,7 +2888,7 @@ function exportConfig(dock, state, snapshot) {
   const settings=Object.fromEntries(configKeys.map(k=>[k,state.settings[k]]));
   const day=new Date().toISOString().slice(0,10);
   download('x-timeline-filter-config-'+day+'.json',{
-    type:configType,format:4,version:'2.4.0',exportedAt:new Date().toISOString(),
+    type:configType,format:4,version:'2.4.1',exportedAt:new Date().toISOString(),
     settings,dock,cryptoTargets:state.cryptoTargets,followBaitTargets:state.followBaitTargets,
     cryptoTerms:state.cryptoTerms,followBaitTerms:state.followBaitTerms,
     groups:state.groups,whitelist:state.whitelist,following:snapshot,accounts:state.accounts,
@@ -3131,6 +3265,8 @@ function resourcesMarkup() {
       ${tile('posts','扫描帖子')}${tile('viaApi','仅用响应')}${tile('requests','作者主页请求')}
     </div>
     <div class="xtf-measures">
+      ${line('scan','最近扫描 / 最近屏蔽')}
+      ${line('visible','已识别作者 / 当前卡片')}
       ${line('authors','扫描作者 / 当前缓存')}
       ${line('matches','曾屏蔽 / 关注放行')}
       ${line('early','新增或更新时直接屏蔽')}
@@ -3184,7 +3320,13 @@ function createResources(app) {
     set('boards',n('boardRequests')+' / '+n('replyRequests'));
     set('followApiRequests',n('followApiRequests'));
     $('m-followApiRequests').parentElement.hidden=!n('followApiRequests');
-    set('hint',!opts.enabled ? '过滤已关闭。' : !opts.reuseTimeline ? '复用已关闭，可在高级设置中开启。'
+    const { time, total, recognized, lastHit } = app.timeline.status;
+    const clock = stamp => stamp ? new Date(stamp).toLocaleTimeString('zh-CN',{hour12:false}) : '—';
+    set('scan',(opts.enabled ? clock(time) : '已停用')+' / '+clock(lastHit));
+    set('visible',opts.enabled ? recognized+' / '+total : '—');
+    set('hint',!opts.enabled ? '过滤已关闭。' : time && !total ? '当前页面未检测到帖子卡片。'
+      : total && !recognized ? '已找到卡片，但未识别到作者。请查看报错日志。'
+      : !opts.reuseTimeline ? '复用已关闭，可在高级设置中开启。'
       : !active ? '页面响应不可用，已回退到网页和主页缓存。'
       : (n('rows') ? '正在监听 '+app.hooks().join('、')+'。' : '暂未读到账号资料，仍按网页过滤。可尝试向下滚动。'));
   }
@@ -3192,6 +3334,7 @@ function createResources(app) {
     bind($('resources'),'toggle','资源统计',renderResources);
     bind($('reset-metrics'),'click','重置统计',() => {
       app.metrics.reset();
+      app.timeline.status.lastHit = 0;
       renderResources();
       note('统计已重置，缓存与限流保留');
     });
@@ -3298,7 +3441,6 @@ const { createEditor } = _m35;
 const { dockKey, wireDock } = _m36;
 const { currentUser } = _m10;
 const { followKey, pendingKey } = _m14;
-const { renderLogs } = _m30;
 const { createResources, resourcesMarkup } = _m37;
 const { registrationLabel } = _m18;
 const { registrationMarkup, syncRegistration, fillRegistration, readRegistration } = _m38;
@@ -3433,7 +3575,7 @@ function createUI(app) {
           <details id="xtf-follow-view"><summary>查看已导入的关注账号</summary><textarea id="xtf-follow-list" readonly aria-label="关注白名单"></textarea></details>
         `)}
         ${section('history','屏蔽日志','log-count','M4 4v6h6 M4 10a9 9 0 1 1 1 7 M12 7v5l3 2',`
-          <small>仅显示最近 5 条，完整导出最多 500 条。</small>
+          <small>同一帖子只记首次屏蔽时间。显示最近 5 条，最多导出 500 条。本页最近屏蔽时间见「资源统计」。</small>
           <div id="xtf-logs" tabindex="0"></div>
           <div class="xtf-actions"><button id="xtf-export-logs">导出全部</button><button id="xtf-clear-logs">清空屏蔽日志</button></div>
 
@@ -3570,7 +3712,7 @@ function createUI(app) {
       $('volume').value=state.settings.soundVolume;
       choose('scope',state.settings.rateScope);
       choose('display',state.settings.collapseInsteadOfRemove?'fold':'hide');
-      syncOptions();pace();showGroups(state);renderStats();renderLogs(state);
+      syncOptions();pace();showGroups(state);renderStats();app.store.logs.refresh();
     }
     fillSettings();trackTheme();listenAudio();bindResources();
     bind($('config-export'),'click','导出配置',()=>{
@@ -3657,13 +3799,17 @@ function createUI(app) {
     });
     bind($('export'),'click','导出名单',()=>download('x-timeline-filter-account-lists.json',{
       accounts:state.accounts,legacyXbangdan:state.legacyXbangdan,exportedAt:new Date().toISOString()}));
+    const syncLogs = () => { if ($('history')?.open && !document.hidden) app.store.logs.refresh(); };
+    bind($('history'),'toggle','读取屏蔽日志',syncLogs);
+    document.addEventListener('visibilitychange',syncLogs);
+    window.addEventListener('focus',syncLogs);
     bind($('export-logs'),'click','导出屏蔽日志',()=>download('x-timeline-filter-logs.csv',[
       ['time','username','displayName','reasons','snippet','tweetId'],
-      ...state.filterLogs.map(x=>[new Date(x.time).toISOString(),x.username,x.displayName,(x.reasons||[]).join('; '),x.snippet,x.tweetId?'id:'+x.tweetId:''])]));
+      ...app.store.logs.refresh().map(x=>[new Date(x.time).toISOString(),x.username,x.displayName,(x.reasons||[]).join('; '),x.snippet,x.tweetId?'id:'+x.tweetId:''])]));
     bind($('export-errors'),'click','导出报错日志',()=>download('x-timeline-filter-errors.csv',[
       ['time','source','message'],...errors.map(x=>[x.time,x.where,x.message])]));
     bind($('clear-logs'),'click','清空屏蔽日志',()=>{
-      if(confirm('清空全部屏蔽日志？')){state.filterLogs=[];save();renderLogs(state)}
+      if(confirm('清空全部屏蔽日志？'))return app.store.logs.clear();
     });
   }
   return { renderStats, createPanel, syncTheme, renderResources };
@@ -3857,11 +4003,12 @@ const { createFollowing } = _m14;
 const { $ } = _m3;
 const { openStore } = _m16;
 const { readErrors, warn } = _m4;
-const { createMetrics } = _m19;
-const { observeResponses } = _m20;
-const { createCache } = _m22;
-const { createQueue } = _m23;
-const { createTimeline } = _m25;
+const { createMetrics } = _m20;
+const { observeResponses } = _m21;
+const { createCache } = _m23;
+const { createQueue } = _m24;
+const { createTimeline } = _m26;
+const { cards } = _m31;
 const { createUI } = _m32;
 const { css } = _m39;
 
@@ -3933,9 +4080,12 @@ function main(popupReader) {
 
   function start() {
     if (launchFollowWorker(followReader)) return;
-    GM_addStyle(css);
+    try { GM_addStyle(css); } catch (e) { warn('加载样式',e); }
     try { app.following.readActor(); } catch (e) { warn('读取关注白名单',e); }
-    app.ui.createPanel();
+    // Neither the settings panel nor a network job is a prerequisite for filtering.
+    try { app.timeline.watch(); } catch (e) { warn('监听时间线',e); }
+    try { app.timeline.scan(); } catch (e) { warn('扫描时间线',e); }
+    try { app.ui.createPanel(); } catch (e) { warn('加载面板',e); }
     started = true;
     let tick = 0, lastUrl = location.href;
     setInterval(() => {
@@ -3950,8 +4100,6 @@ function main(popupReader) {
         setTimeout(() => app.timeline.scan(),500);
       }
     },1000);
-    app.timeline.scan();
-    app.timeline.watch();
     if (state.settings.enabled) app.boards.refresh();
     setInterval(() => { if (state.settings.enabled) app.boards.refresh(); },1800000);
   }
@@ -3962,7 +4110,7 @@ function main(popupReader) {
   let booted = false;
   function ready() {
     if (booted || !document.body) return;
-    if (document.readyState === 'loading' && !document.querySelector('article[data-testid="tweet"]')) return;
+    if (document.readyState === 'loading' && !document.querySelector(cards)) return;
     booted = true;
     boot.disconnect();
     document.removeEventListener('DOMContentLoaded',ready);

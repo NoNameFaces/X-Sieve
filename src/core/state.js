@@ -2,14 +2,24 @@ import { warn, setAlertPrefs } from "./alerts.js";
 import { validTargets, defaultCrypto, defaultFollow, legacyTargets, groupTargets } from "../rules/keywords.js";
 import { registrationDefaults, validRegistration } from "../rules/registration.js";
 import { readBoardStats } from "../sources/schedule.js";
+import { logKey, validLogs, createLogs } from "../timeline/logs.js";
 
 const KEY = 'xtf_v1_state';
 const boardTokenKey = 'xtf_boards_revision';
 const boardKeys = ['accounts','boardStats','boardHold','lastSuccessfulUpdate','lastXbangdanUpdate',
-  'lastUpdateAdded','lastUpdateResult','lastXbangdanResult','boardToken','rank041'];
+  'lastUpdateAdded','lastUpdateResult','lastXbangdanResult','boardToken','rank041','legacyXbangdan'];
+const profileKeys = ['profileCache','profileFailCache','profilePauseUntil'];
 
-// A long paginated refresh can overlap log/cache saves in other X tabs.
-// Publish a small change marker so they don't write an old list over a new page.
+// Background work owns only these fields. In particular a slow or failed
+// board refresh must not undo a change to the master switch in another tab.
+function patchLatest(state,keys) {
+  const latest = GM_getValue(KEY,null);
+  if (latest == null) return { ...state };
+  if (typeof latest !== 'object' || Array.isArray(latest)) throw Error('数据格式异常，未写入');
+  const next = { ...latest };
+  for (const key of keys) next[key] = state[key];
+  return next;
+}
 function writeBoardState(data) {
   data.boardToken = crypto.randomUUID();
   GM_setValue(KEY,data);
@@ -74,7 +84,6 @@ const DEFAULTS = {
   lastSuccessfulUpdate: 0,
   lastUpdateResult: '尚未更新',
   lastUpdateAdded: 0,
-  filterLogs: [],
   profilePauseUntil: 0,
   profileFailCache: {}
 };
@@ -82,6 +91,17 @@ function openStore() {
   let raw;
   try{raw=GM_getValue(KEY,{});if(!raw||typeof raw!=='object'||Array.isArray(raw))throw Error('数据格式异常')}
   catch(e){warn('读取设置失败，停止运行以保护数据',e);return}
+  // Copy first. A present, empty log is an intentional clear, not a request
+  // to restore an older tab's history.
+  if (Object.hasOwn(raw,'filterLogs')) {
+    try {
+      if (GM_getValue(logKey,null) === null) GM_setValue(logKey,validLogs(raw.filterLogs));
+      const { filterLogs, ...rest } = raw;
+      GM_setValue(KEY,rest);
+      raw = rest;
+    } catch (e) { warn('迁移屏蔽日志失败，本页仍继续过滤',e); }
+  }
+  const logs = createLogs(raw.filterLogs);
   const state = Object.assign({}, DEFAULTS, raw);
   delete state._updating;delete state._xbangdanUpdating;
   state.settings = Object.assign({}, DEFAULTS.settings, state.settings || {});
@@ -105,7 +125,6 @@ function openStore() {
   state.xbangdanAccounts = state.xbangdanAccounts || {};
   state.lastXbangdanUpdate = Number(state.lastXbangdanUpdate) || 0;
   state.profileCache = state.profileCache || {};
-  state.filterLogs = Array.isArray(state.filterLogs) ? state.filterLogs : [];
   state.profilePauseUntil = Number(state.profilePauseUntil) || 0;
   state.profileFailCache = Object.assign(Object.create(null), state.profileFailCache);
   for (const [key, until] of Object.entries(state.profileFailCache)) {
@@ -124,10 +143,17 @@ function openStore() {
     state.accounts = Object.assign(Object.create(null),latest.accounts);
     return true;
   }
-  function save(boardsChanged = false) {
+  function save(scope = 'settings') {
     try {
-      if (boardsChanged) writeBoardState(state);
-      else {
+      if (scope === 'boards') {
+        const next = patchLatest(state,boardKeys);
+        delete next.cumulativeAccounts;
+        delete next.xbangdanAccounts;
+        writeBoardState(next);
+        state.boardToken = next.boardToken;
+      } else if (scope === 'profiles') {
+        GM_setValue(KEY,patchLatest(state,profileKeys));
+      } else {
         syncBoards();
         GM_setValue(KEY,state);
       }
@@ -137,7 +163,7 @@ function openStore() {
       return false;
     }
   }
-  return { state, save, syncBoards, revision: 0 };
+  return { state, logs, save, syncBoards, revision: 0 };
 }
 
 export { KEY, writeBoardState, advanced, advancedNumbers, prefs09, DEFAULTS, openStore };

@@ -70,7 +70,7 @@ def run(browser):
     el('save').click()
     assert hidden() == ['p1']
     assert '注册于 2025-04-01 00:15' in page.locator('.xtf-reasons').text_content()
-    assert '本月注册' in page.evaluate('store.xtf_v1_state.filterLogs[0].reasons[0]')
+    assert '本月注册' in page.evaluate('store.xtf_filter_logs_v1[0].reasons[0]')
     for mode, count in [('months','2'),('years','3')]:
         el('reg-mode').select_option(mode)
         field = el('reg-' + mode)

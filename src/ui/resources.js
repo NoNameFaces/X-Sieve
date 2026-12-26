@@ -10,6 +10,8 @@ function resourcesMarkup() {
       ${tile('posts','扫描帖子')}${tile('viaApi','仅用响应')}${tile('requests','作者主页请求')}
     </div>
     <div class="xtf-measures">
+      ${line('scan','最近扫描 / 最近屏蔽')}
+      ${line('visible','已识别作者 / 当前卡片')}
       ${line('authors','扫描作者 / 当前缓存')}
       ${line('matches','曾屏蔽 / 关注放行')}
       ${line('early','新增或更新时直接屏蔽')}
@@ -63,7 +65,13 @@ function createResources(app) {
     set('boards',n('boardRequests')+' / '+n('replyRequests'));
     set('followApiRequests',n('followApiRequests'));
     $('m-followApiRequests').parentElement.hidden=!n('followApiRequests');
-    set('hint',!opts.enabled ? '过滤已关闭。' : !opts.reuseTimeline ? '复用已关闭，可在高级设置中开启。'
+    const { time, total, recognized, lastHit } = app.timeline.status;
+    const clock = stamp => stamp ? new Date(stamp).toLocaleTimeString('zh-CN',{hour12:false}) : '—';
+    set('scan',(opts.enabled ? clock(time) : '已停用')+' / '+clock(lastHit));
+    set('visible',opts.enabled ? recognized+' / '+total : '—');
+    set('hint',!opts.enabled ? '过滤已关闭。' : time && !total ? '当前页面未检测到帖子卡片。'
+      : total && !recognized ? '已找到卡片，但未识别到作者。请查看报错日志。'
+      : !opts.reuseTimeline ? '复用已关闭，可在高级设置中开启。'
       : !active ? '页面响应不可用，已回退到网页和主页缓存。'
       : (n('rows') ? '正在监听 '+app.hooks().join('、')+'。' : '暂未读到账号资料，仍按网页过滤。可尝试向下滚动。'));
   }
@@ -71,6 +79,7 @@ function createResources(app) {
     bind($('resources'),'toggle','资源统计',renderResources);
     bind($('reset-metrics'),'click','重置统计',() => {
       app.metrics.reset();
+      app.timeline.status.lastHit = 0;
       renderResources();
       note('统计已重置，缓存与限流保留');
     });
