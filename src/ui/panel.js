@@ -9,6 +9,7 @@ import { dockKey, wireDock } from "./dock.js";
 import { currentUser } from "../following/worker.js";
 import { followKey, pendingKey } from "../following/snapshot.js";
 import { createResources, resourcesMarkup } from "./resources.js";
+import { bindRateCheck } from "./rate-check.js";
 import { registrationLabel } from "../rules/registration.js";
 import { registrationMarkup, syncRegistration, fillRegistration, readRegistration } from "./registration.js";
 import { boards, schedule } from "../sources/schedule.js";
@@ -107,8 +108,14 @@ function createUI(app) {
               ${radio('scope','all','全量扫描（含非蓝V）')}
             </fieldset>
             <div role="alert" id="xtf-rate-warning" hidden>⚠ ${rateWarning}</div>
-            <small>简介查询也遵循所选范围。名单、昵称和正文仍对所有账号生效。</small>
+            <small>日均按总帖数除以注册至今天数计算，注册不足一天按一天算。简介查询也遵循所选范围。</small>
           </div>
+          <div class="xtf-row" id="xtf-rate-check">
+            <input type="text" id="xtf-check-handle" autocomplete="off" spellcheck="false" placeholder="@用户名或留空查当前主页" aria-label="检查发帖量的账号">
+            <button type="button" id="xtf-check-rate">检查发帖量</button>
+          </div>
+          <small id="xtf-rate-result" role="status"></small>
+          <small>仅使用本页资料，不发起额外请求。检查结果只针对发帖量规则。</small>
         `)}
         ${section('registration','注册时间过滤','registration-stat','M4 5h16v16H4z M8 3v4 M16 3v4 M4 10h16 M8 15h3',registrationMarkup(toggle))}
         ${section('display','屏蔽方式','display-stat','M2 12Q12 -3 22 12Q12 27 2 12Z M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',`
@@ -202,7 +209,8 @@ function createUI(app) {
     const mark=()=>{
       dirty=true;clearNote();$('note').textContent='有未保存的更改';
     };
-    panel.addEventListener('input',e=>{if(e.target.type!=='file')mark()});
+    panel.addEventListener('input',e=>{if(e.target.type!=='file' && e.target!==$('check-handle'))mark()});
+    bindRateCheck(app,()=>dirty);
     const { readGroups, showGroups } = createEditor(mark);
     $('early').setAttribute('aria-describedby','xtf-early-hint');
     const toggles={'early':'earlyFilter','reuse':'reuseTimeline','live':'liveFollowing','sound':'errorSound','pause':'pauseProfiles','enabled':'enabled','list':'cumulativeListEnabled','xbangdan':'xbangdanListEnabled',

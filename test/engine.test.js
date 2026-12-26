@@ -157,3 +157,33 @@ test('periodic rescans deduplicate, reset only affects metrics', () => {
   m.once('posts','id:1');
   assert.deepEqual(m.totals,{posts:1});
 });
+
+test('lifetime volume uses exact user counts and valid dates, strict > 30 in the blue scope',()=>{
+  const now=Date.parse('2026-12-26T00:00:00Z');
+  const state=model({rateScope:'blue'});
+  const run=createEngine(state,lists);
+  const author=userFields({__typename:'User',username:'writer',core:{created_at_ms:0},
+    created_at:'2023-05-15',tweet_counts:{tweets:'2万'},public_metrics:{tweet_count:20000},is_blue_verified:true});
+  assert.equal(author.statusesCount,20000);
+  assert.equal(author.createdAt,'2023-05-15T00:00:00.000Z');
+  assert.equal(run(post,author,now).reasons.length,0);
+  assert.match(run({...post,han:false},{...author,statusesCount:50000},now).reasons[0],/日均发帖/);
+  const recent={...author,createdAt:new Date(now-10*86400000).toISOString(),statusesCount:300};
+  assert.equal(run(post,recent,now).reasons.length,0);
+  assert.equal(run(post,{...recent,statusesCount:301},now).reasons.length,1);
+  assert.equal(run(post,{...recent,statusesCount:301,blueVerified:false},now).reasons.length,0);
+  assert.equal(userFields({screen_name:'writer',statuses_count:'2万'}).statusesCount,undefined);
+});
+
+test('generic status URLs map to the exact tweet author only for the current cache',()=>{
+  const state=model(),cache=createCache(state);
+  cache.rememberTweet({id:'123',key:'correct'},4);
+  cache.rememberTweet({id:'123',key:'late'},1);
+  assert.equal(cache.tweetAuthor('123'),'correct');
+  assert.equal(cache.tweetAuthor('321'),undefined);
+  state.settings.reuseTimeline=false;
+  assert.equal(cache.tweetAuthor('123'),undefined);
+  state.settings.reuseTimeline=true;
+  cache.reset();
+  assert.equal(cache.tweetAuthor('123'),undefined);
+});

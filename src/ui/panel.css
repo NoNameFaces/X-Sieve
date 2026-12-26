@@ -50,6 +50,9 @@
   display:block;background:#080a0b;border:1px solid #374149;border-radius:9px;padding:8px 9px;
   margin:7px 0;width:100%;font-size:13px;line-height:1.5}
 #xtf-panel input[type=number]{width:83px;margin:0}
+#xtf-panel #xtf-rate-check input{min-width:0;font-size:12px}
+#xtf-panel #xtf-rate-check button{flex:none;padding:8px 10px}
+#xtf-panel #xtf-rate-result:not(:empty){white-space:pre-line;margin:4px 0 8px;color:inherit;font-variant-numeric:tabular-nums}
 #xtf-panel #xtf-registration summary{white-space:nowrap}
 #xtf-panel #xtf-registration-stat{min-width:0;white-space:normal;word-break:keep-all;overflow-wrap:anywhere;text-align:right;text-wrap:balance}
 #xtf-panel #xtf-reg-options{margin-top:5px;font-size:13px}

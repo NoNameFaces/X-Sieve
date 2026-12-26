@@ -97,7 +97,7 @@ def direct(browser):
     print('PASS official UI: consent, anonymous GET, cancellation, 429, partial, complete, account switch, no tab or persisted token')
 
 
-def web(browser):
+def web(browser, page_html=page_html):
     context=browser.new_context(viewport={'width':1100,'height':850})
     errors,seen=[],[]
     def watch(p):
@@ -176,7 +176,7 @@ def web(browser):
     def sync(mode):
         page.evaluate("mode=>localStorage.mode=mode",mode)
         page.click('#xtf-follow-sync')
-        page.wait_for_function("!GM_getValue('xtf_follow_job_08') && document.querySelector('#xtf-follow-sync').textContent.includes('导入')")
+        page.wait_for_function("!GM_getValue('xtf_follow_job_08') && !document.querySelector('#xtf-follow-sync').disabled && document.querySelector('#xtf-follow-sync').textContent.includes('导入')")
         return page.evaluate("GM_getValue('xtf_following_08_alice')")
     names={'u'+str(i) for i in range(250)}
     rows=sync('first')

@@ -43,10 +43,10 @@ function observeResponses(page, { metrics, begin, accept, keyById }) {
     try {
       const body = typeof value === 'string' ? JSON.parse(value) : value;
       const posts = [];
-      const collect = ticket.early && ticket.action === 'read' ? node => {
+      const collect = ticket.action === 'read' ? node => {
         if (posts.length >= 256) return;
         const post = projectTweet(node);
-        if (post) posts.push(post);
+        if (post) posts.push(ticket.early ? post : {id:post.id,key:post.key});
       } : undefined;
       const rows = extractUsers(body, ticket.action === 'read' ? '' : ticket.action, keyById, collect);
       if (accept(ticket,rows,posts)) {

@@ -3,6 +3,7 @@ import { delay, $, accountKey } from "../core/util.js";
 import { warn } from "../core/alerts.js";
 import { note } from "../ui/base.js";
 import { currentUser, followJobKey, followExpiry } from "./worker.js";
+import { loginIdentity } from "./identity.js";
 
 const followKey=owner=>'xtf_following_08_'+owner;
 function validSnapshot(data){
@@ -78,7 +79,25 @@ function createFollowing(app) {
       if(readActor(force)){whiteStats();reprocessTimeline()}
     }catch(e){warn('读取关注白名单',e)}
   }
-  function syncFollowing(){
+  async function syncFollowing(){
+    if (followBusy) return runImport(null);
+    if (!currentUser()) {
+      const progress=$('follow-progress');
+      const button=$('follow-sync');
+      button.disabled=true;
+      progress.textContent='正在等待 X 的账号菜单或个人资料链接…';
+      try {
+        for (let i=0; i<16 && !currentUser(); i++) await delay(250);
+        const {user,conflict}=loginIdentity();
+        if (!user) throw Error(conflict
+          ? '侧栏显示的账号不一致，请确认账号切换完成后重试。原名单保留'
+          : '读不到登录账号。请展开 X 的侧栏，确认「个人资料」或账号菜单已显示后重试。原名单保留');
+      } finally {
+        progress.textContent='';
+        button.disabled=false;
+      }
+      if (followBusy) return;
+    }
     return runImport(null);
   }
   async function syncOfficial(event){

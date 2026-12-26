@@ -3,7 +3,7 @@ import { accountKey } from "../core/util.js";
 import { warn } from "../core/alerts.js";
 import { note } from "../ui/base.js";
 import { createEngine } from "../rules/engine.js";
-import { cards, isCard, hasChineseBody, getAuthor, postInfo } from "./dom.js";
+import { cards, isCard, getAuthor, postInfo } from "./dom.js";
 
 function createTimeline(app) {
   const { state } = app.store;
@@ -23,7 +23,7 @@ function createTimeline(app) {
   }
   function revealOne(article,record){
     if(!record?.hidden||articles.get(article)!==record||!article.isConnected)return false;
-    const current=getAuthor(article);
+    const current=getAuthor(article,cache);
     if(!current)return false;
     const fresh=postInfo(article,current);
     if(fresh.handle!==record.handle || (record.tweetId && fresh.tweetId!==record.tweetId))return false;
@@ -87,16 +87,18 @@ function createTimeline(app) {
   const immediate = () => state.settings.enabled && state.settings.earlyFilter;
 
   function prepare(posts,seq) {
-    if (!immediate() || !state.settings.reuseTimeline) return;
+    if (!state.settings.enabled || !state.settings.reuseTimeline) return;
     for (const post of posts) {
-      if (early.prepare(post,seq,decide)) changed(post.key);
+      const learned = cache.rememberTweet(post,seq);
+      const planned = immediate() && post.body !== undefined && early.prepare(post,seq,decide);
+      if (learned || planned) changed(post.key);
     }
   }
 
   function decision(article,author,info) {
     const post = {
       key: info.handle, name: author.displayName+' @'+author.handle,
-      blue: author.blue, body: info.body, han: hasChineseBody(article)
+      blue: author.blue, body: info.body, han: /\p{Script=Han}/u.test(info.body)
     };
     const plan = immediate() && state.settings.reuseTimeline ? early.lookup(info) : undefined;
     return decide(post,cache.get(post.key),Date.now(),plan);
@@ -108,7 +110,7 @@ function createTimeline(app) {
     if (!article.isConnected || !state.settings.enabled) return false;
     const record = articles.get(article);
     if (!record || record.open || record.hidden || revealed.has(record.id)) return false;
-    const author = getAuthor(article);
+    const author = getAuthor(article,cache);
     if (!author || accountKey(author.handle) !== key) return false;
     const info = postInfo(article,author);
     return info.id === record.id && !!decision(article,author,info).needsRequest;
@@ -125,7 +127,7 @@ function createTimeline(app) {
         app.queue.prune(pending);
         for (const article of document.querySelectorAll(cards)) {
           const rec = articles.get(article);
-          if (rec && pending.has(rec.handle)) evaluateArticle(article,true);
+          if (rec ? pending.has(rec.handle) : isCard(article)) evaluateArticle(article,true);
         }
       } catch (e) { warn('刷新作者资料',e); }
       finally { pending.clear(); }
@@ -143,7 +145,7 @@ function createTimeline(app) {
     if (!state.settings.enabled) {restore(article,record); return}
     if (!isCard(article)) {restore(article,record); return}
     if (sample) sample.total++;
-    const author=getAuthor(article);
+    const author=getAuthor(article,cache);
     if (!author?.handle) {restore(article,record); return}
     const info=postInfo(article,author);
     if (sample) sample.recognized++;

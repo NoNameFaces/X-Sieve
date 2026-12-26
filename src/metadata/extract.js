@@ -13,17 +13,26 @@ function userFields(user) {
   if (user.__typename && user.__typename !== 'User') return null;
   const legacy = user.legacy || user;
   const core = user.core || {};
-  const name = core.screen_name ?? legacy.screen_name ?? user.screen_name;
+  const name = core.screen_name ?? legacy.screen_name ?? user.screen_name ??
+    (user.public_metrics || user.__typename === 'User' ? user.username : undefined);
   if (typeof name !== 'string' || !/^\w{1,15}$/.test(name)) return null;
   const out = { key: name.toLowerCase() };
   const id = user.rest_id ?? user.id_str ?? legacy.id_str;
   if (typeof id === 'string' && /^\d{1,24}$/.test(id)) out.id = id;
   const bio = user.profile_bio?.description ?? legacy.description;
   if (typeof bio === 'string') out.bio = bio.slice(0,2048);
-  const number = user.tweet_counts?.tweets ?? legacy.statuses_count;
-  if ((typeof number === 'number' || typeof number === 'string' && /^\d+$/.test(number))
-      && Number.isSafeInteger(+number) && +number >= 0) out.statusesCount = +number;
-  const created = parseDate(core.created_at_ms ?? core.created_at ?? legacy.created_at);
+  // Only exact lifetime counters on this user. A missing/invalid modern
+  // field must not mask an exact count or date in another representation.
+  for (const number of [user.tweet_counts?.tweets,legacy.statuses_count,user.statuses_count,
+    user.public_metrics?.tweet_count,user.tweet_counts?.statuses_count]) {
+    if ((typeof number === 'number' || typeof number === 'string' && /^\d+$/.test(number))
+        && Number.isSafeInteger(+number) && +number >= 0) {
+      out.statusesCount = +number;
+      break;
+    }
+  }
+  const created = parseDate(core.created_at_ms) || parseDate(core.created_at) ||
+    parseDate(legacy.created_at) || parseDate(user.created_at_ms) || parseDate(user.created_at);
   if (created) out.createdAt = created;
   const blue = user.verification?.is_blue_verified ?? user.is_blue_verified ?? legacy.is_blue_verified;
   if (typeof blue === 'boolean') out.blueVerified = blue;

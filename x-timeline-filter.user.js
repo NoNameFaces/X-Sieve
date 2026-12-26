@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Timeline Filter - BlueV Edition
 // @namespace    local.x.timeline.filter
-// @version      2.4.1
+// @version      2.4.2
 // @homepageURL  https://github.com/NoNameFaces/X-Sieve
 // @supportURL   https://github.com/NoNameFaces/X-Sieve/issues
 // @updateURL    https://raw.githubusercontent.com/NoNameFaces/X-Sieve/main/x-timeline-filter.meta.js
@@ -573,8 +573,73 @@ function createRankings(app, { request = gmRequest, pause = delay, random = Math
 return { createRankings, validateRank };
 })();
 
+// src/following/identity.js
+const _m11 = (() => {
+// Only use controls for the signed-in account. A profile URL, post author,
+// suggestion or the first account in a menu is not evidence of who is signed in.
+const ignored = 'main,article,[role="article"],[data-testid="tweet"],aside,[role="menu"],[role="dialog"],#xtf-panel,[hidden],[aria-hidden="true"]';
+const profileLabel = /^(?:profile|my profile|个人资料|個人資料|个人主页|個人主頁|个人档案|個人檔案|我的主页|我的主頁|プロフィール)$/i;
+const menuLabel = /^(?:account menu|switch accounts|账号菜单|帳號選單|账户菜单|帐户菜单|切换账号|切換帳號|アカウントメニュー)$/i;
+const clean = s => (s || '').replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g,'').trim();
+
+function profileKey(link) {
+  try {
+    const url = new URL(link.getAttribute('href'),location.origin);
+    if (!/^https:\/\/(?:(?:www|mobile)\.)?(?:x|twitter)\.com$/.test(url.origin)) return '';
+    const key = url.pathname.match(/^\/@?(\w{1,15})\/?$/)?.[1].toLowerCase();
+    if (key && !/^(?:i|home|explore|compose|messages|notifications|settings|search|bookmarks|profile|login|logout)$/.test(key)) return key;
+  } catch { /* Partially rendered or malformed link. */ }
+  return '';
+}
+
+function loginIdentity() {
+  const names = new Set();
+  const add = key => { if (key) names.add(key.toLowerCase()); };
+  function switcher(el) {
+    // A compact sidebar can show only the avatar. A display name can itself
+    // look like a handle, so require agreement if both are present.
+    for (const avatar of el.querySelectorAll('[data-testid^="UserAvatar-Container-"]')) {
+      const key=avatar.dataset.testid.match(/^UserAvatar-Container-(\w{1,15})$/i)?.[1];
+      if (key && !/^(undefined|null|unknown)$/i.test(key)) add(key);
+    }
+    for (const node of [el,...el.querySelectorAll('span,bdi,[dir="ltr"]')]) {
+      add(clean(node.textContent).match(/^@(\w{1,15})$/)?.[1]);
+    }
+    for (const label of [el.getAttribute('aria-label'),el.title]) {
+      add(clean(label).match(/(?:^|[\s,，:：])@(\w{1,15})(?=$|[\s,，])/i)?.[1]);
+    }
+  }
+  for (const node of document.querySelectorAll('[data-testid="AppTabBar_Profile_Link"],[data-testid="SideNav_AccountSwitcher_Button"]')) {
+    if (node.closest(ignored)) continue;
+    if (node.dataset.testid==='SideNav_AccountSwitcher_Button') switcher(node);
+    else {
+      const a = node.closest('a[href]') || node.querySelector('a[href]');
+      if (a) add(profileKey(a));
+    }
+  }
+  if (!names.size) {
+    // Alternate layouts may remove both testing ids, while retaining accessible
+    // navigation labels. Do not infer identity from an arbitrary profile link.
+    for (const nav of document.querySelectorAll('[role="banner"],header,nav,[role="navigation"]')) {
+      if (nav.closest(ignored)) continue;
+      for (const el of nav.querySelectorAll('a[href],button[aria-label],[role="button"][aria-label]')) {
+        if (el.closest(ignored)) continue;
+        const label=clean(el.getAttribute('aria-label'));
+        if (el.matches('a[href]')) {
+          if ([label,clean(el.title),clean(el.textContent)].some(s=>profileLabel.test(s))) add(profileKey(el));
+        } else if (menuLabel.test(label.split(/[，,:：]/)[0].trim())) switcher(el);
+      }
+    }
+  }
+  return { user:names.size===1 ? names.values().next().value : '', conflict:names.size>1 };
+}
+function currentUser() { return loginIdentity().user; }
+
+return { currentUser, loginIdentity };
+})();
+
 // src/metadata/extract.js
-const _m12 = (() => {
+const _m13 = (() => {
 // Accept explicit user fields only. A tweet has its own created_at, and an
 // author's following count is not a relationship with the current viewer.
 function parseDate(value) {
@@ -590,17 +655,26 @@ function userFields(user) {
   if (user.__typename && user.__typename !== 'User') return null;
   const legacy = user.legacy || user;
   const core = user.core || {};
-  const name = core.screen_name ?? legacy.screen_name ?? user.screen_name;
+  const name = core.screen_name ?? legacy.screen_name ?? user.screen_name ??
+    (user.public_metrics || user.__typename === 'User' ? user.username : undefined);
   if (typeof name !== 'string' || !/^\w{1,15}$/.test(name)) return null;
   const out = { key: name.toLowerCase() };
   const id = user.rest_id ?? user.id_str ?? legacy.id_str;
   if (typeof id === 'string' && /^\d{1,24}$/.test(id)) out.id = id;
   const bio = user.profile_bio?.description ?? legacy.description;
   if (typeof bio === 'string') out.bio = bio.slice(0,2048);
-  const number = user.tweet_counts?.tweets ?? legacy.statuses_count;
-  if ((typeof number === 'number' || typeof number === 'string' && /^\d+$/.test(number))
-      && Number.isSafeInteger(+number) && +number >= 0) out.statusesCount = +number;
-  const created = parseDate(core.created_at_ms ?? core.created_at ?? legacy.created_at);
+  // Only exact lifetime counters on this user. A missing/invalid modern
+  // field must not mask an exact count or date in another representation.
+  for (const number of [user.tweet_counts?.tweets,legacy.statuses_count,user.statuses_count,
+    user.public_metrics?.tweet_count,user.tweet_counts?.statuses_count]) {
+    if ((typeof number === 'number' || typeof number === 'string' && /^\d+$/.test(number))
+        && Number.isSafeInteger(+number) && +number >= 0) {
+      out.statusesCount = +number;
+      break;
+    }
+  }
+  const created = parseDate(core.created_at_ms) || parseDate(core.created_at) ||
+    parseDate(legacy.created_at) || parseDate(user.created_at_ms) || parseDate(user.created_at);
   if (created) out.createdAt = created;
   const blue = user.verification?.is_blue_verified ?? user.is_blue_verified ?? legacy.is_blue_verified;
   if (typeof blue === 'boolean') out.blueVerified = blue;
@@ -653,7 +727,7 @@ return { extractUsers, userFields, parseDate };
 })();
 
 // src/metadata/network.js
-const _m13 = (() => {
+const _m14 = (() => {
 // Passive, read-only JSON tap shared by the timeline and the one-off import tab.
 // Each caller selects only the operations it needs, before any body is copied.
 const maxSize = 6 * 1024 * 1024;
@@ -750,9 +824,9 @@ return { observeJSON };
 })();
 
 // src/following/web.js
-const _m11 = (() => {
-const { userFields } = _m12;
-const { observeJSON } = _m13;
+const _m12 = (() => {
+const { userFields } = _m13;
+const { observeJSON } = _m14;
 
 const userId = value => typeof value === 'string' && /^\d{1,24}$/.test(value) ? value : '';
 
@@ -858,21 +932,14 @@ return { followOperation, profileSummary, webFollowing, listenFollowing };
 
 // src/following/worker.js
 const _m10 = (() => {
+const { currentUser } = _m11;
 const { delay } = _m3;
 const { warn } = _m4;
-const { listenFollowing } = _m11;
+const { listenFollowing } = _m12;
 
 // Read only the logged-in user's profile and Following tab. No cookies or API tokens.
 const followJobKey='xtf_follow_job_08';
 const followExpiry=45*60000;
-function currentUser(){
-  const profile=document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
-  const a=profile?.getAttribute('href')?.match(/^(?:https:\/\/(?:x|twitter)\.com)?\/(\w{1,15})\/?(?:[?#].*)?$/i)?.[1]?.toLowerCase();
-  const switcher=document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
-  const b=[...switcher?.querySelectorAll('span')||[]].map(x=>x.textContent.trim()).find(s=>/^@\w{1,15}$/.test(s))?.slice(1).toLowerCase();
-  if(a&&b&&a!==b)return '';
-  return a||b||'';
-}
 function readFollowingCount(owner){
   const root=document.querySelector('[data-testid="primaryColumn"]')||document.querySelector('main');
   const a=[...root?.querySelectorAll('a[href]')||[]].find(el=>!el.closest('article') &&
@@ -1100,7 +1167,7 @@ return { currentUser, followJobKey, followExpiry, prepareFollowWorker, launchFol
 })();
 
 // src/following/official.js
-const _m15 = (() => {
+const _m16 = (() => {
 // Optional, explicitly invoked X API v2 client. The default importer never
 // uses this client. Never put the user's OAuth token in the page, GM storage,
 // URLs, progress reports, exported configuration or error messages.
@@ -1242,12 +1309,13 @@ return { chooseTokenFile, readFollowingV2, syncViaAPI };
 })();
 
 // src/following/snapshot.js
-const _m14 = (() => {
-const { chooseTokenFile, syncViaAPI } = _m15;
+const _m15 = (() => {
+const { chooseTokenFile, syncViaAPI } = _m16;
 const { delay, $, accountKey } = _m3;
 const { warn } = _m4;
 const { note } = _m9;
 const { currentUser, followJobKey, followExpiry } = _m10;
+const { loginIdentity } = _m11;
 
 const followKey=owner=>'xtf_following_08_'+owner;
 function validSnapshot(data){
@@ -1323,7 +1391,25 @@ function createFollowing(app) {
       if(readActor(force)){whiteStats();reprocessTimeline()}
     }catch(e){warn('读取关注白名单',e)}
   }
-  function syncFollowing(){
+  async function syncFollowing(){
+    if (followBusy) return runImport(null);
+    if (!currentUser()) {
+      const progress=$('follow-progress');
+      const button=$('follow-sync');
+      button.disabled=true;
+      progress.textContent='正在等待 X 的账号菜单或个人资料链接…';
+      try {
+        for (let i=0; i<16 && !currentUser(); i++) await delay(250);
+        const {user,conflict}=loginIdentity();
+        if (!user) throw Error(conflict
+          ? '侧栏显示的账号不一致，请确认账号切换完成后重试。原名单保留'
+          : '读不到登录账号。请展开 X 的侧栏，确认「个人资料」或账号菜单已显示后重试。原名单保留');
+      } finally {
+        progress.textContent='';
+        button.disabled=false;
+      }
+      if (followBusy) return;
+    }
     return runImport(null);
   }
   async function syncOfficial(event){
@@ -1445,7 +1531,7 @@ return { createFollowing, followKey, validSnapshot, pendingKey };
 })();
 
 // src/rules/keywords.js
-const _m17 = (() => {
+const _m18 = (() => {
 const { norm } = _m3;
 
 const fieldNames={name:'名称',post:'正文',bio:'简介'};
@@ -1503,7 +1589,7 @@ return { compileRules, checkField, fieldNames, legacyTargets, validTargets, read
 })();
 
 // src/rules/registration.js
-const _m18 = (() => {
+const _m19 = (() => {
 // Account creation only. The metadata layer normalizes author timestamps to ISO.
 const registrationDefaults = {
   registrationEnabled: false, registrationMode: 'thisMonth',
@@ -1580,7 +1666,7 @@ return { registrationDefaults, registrationModes, validRegistration, registratio
 })();
 
 // src/timeline/logs.js
-const _m19 = (() => {
+const _m20 = (() => {
 const { warn } = _m4;
 
 // Only the log writer touches this key. A board checkpoint in another tab
@@ -1680,12 +1766,12 @@ return { logKey, validLogs, mergeLog, createLogs };
 })();
 
 // src/core/state.js
-const _m16 = (() => {
+const _m17 = (() => {
 const { warn, setAlertPrefs } = _m4;
-const { validTargets, defaultCrypto, defaultFollow, legacyTargets, groupTargets } = _m17;
-const { registrationDefaults, validRegistration } = _m18;
+const { validTargets, defaultCrypto, defaultFollow, legacyTargets, groupTargets } = _m18;
+const { registrationDefaults, validRegistration } = _m19;
 const { readBoardStats } = _m8;
-const { logKey, validLogs, createLogs } = _m19;
+const { logKey, validLogs, createLogs } = _m20;
 
 const KEY = 'xtf_v1_state';
 const boardTokenKey = 'xtf_boards_revision';
@@ -1853,7 +1939,7 @@ return { KEY, writeBoardState, advanced, advancedNumbers, prefs09, DEFAULTS, ope
 })();
 
 // src/core/metrics.js
-const _m20 = (() => {
+const _m21 = (() => {
 // Local to a tab, no tweet text, handle list or GM writes. Use a bounded
 // deduplication window so periodic DOM rescans do not inflate the totals.
 function createMetrics() {
@@ -1881,7 +1967,7 @@ return { createMetrics };
 })();
 
 // src/timeline/early.js
-const _m22 = (() => {
+const _m23 = (() => {
 // Only the tweet's own author and text may be paired. A nested quote can
 // get its own plan, but must never supply text to the outer card.
 function projectTweet(node) {
@@ -1949,10 +2035,10 @@ return { createEarlyFilter, projectTweet };
 })();
 
 // src/metadata/observe.js
-const _m21 = (() => {
-const { observeJSON } = _m13;
-const { projectTweet } = _m22;
-const { extractUsers } = _m12;
+const _m22 = (() => {
+const { observeJSON } = _m14;
+const { projectTweet } = _m23;
+const { extractUsers } = _m13;
 
 const reads = new Set([
   'TweetDetail','TweetResultByRestId','TweetResultsByRestIds',
@@ -1995,10 +2081,10 @@ function observeResponses(page, { metrics, begin, accept, keyById }) {
     try {
       const body = typeof value === 'string' ? JSON.parse(value) : value;
       const posts = [];
-      const collect = ticket.early && ticket.action === 'read' ? node => {
+      const collect = ticket.action === 'read' ? node => {
         if (posts.length >= 256) return;
         const post = projectTweet(node);
-        if (post) posts.push(post);
+        if (post) posts.push(ticket.early ? post : {id:post.id,key:post.key});
       } : undefined;
       const rows = extractUsers(body, ticket.action === 'read' ? '' : ticket.action, keyById, collect);
       if (accept(ticket,rows,posts)) {
@@ -2024,8 +2110,8 @@ return { observeResponses, route, classifyURL };
 })();
 
 // src/metadata/cache.js
-const _m23 = (() => {
-const { parseDate } = _m12;
+const _m24 = (() => {
+const { parseDate } = _m13;
 
 const profileKeys = ['bio', 'statusesCount', 'createdAt'];
 const apiKeys = [...profileKeys, 'following', 'blueVerified'];
@@ -2036,11 +2122,27 @@ const relationTTL = 15 * 60 * 1000;
 function createCache(state, capacity = 2500) {
   const entries = new Map();
   const ids = new Map();
+  const tweetAuthors = new Map();
   let serial = 0;
   let epoch = 0;
   const ticket = () => ({ epoch, seq: ++serial });
   const valid = t => t?.epoch === epoch;
   const ttl = () => state.settings.profileCacheHours * 3600000;
+
+  // A generic /i/status/ID URL contains no handle. Join on this exact ID
+  // only. No text, profile data or prefetch counters are persisted here.
+  function rememberTweet(post,seq) {
+    const old = tweetAuthors.get(post.id);
+    if (old && old.seq > seq) return false;
+    tweetAuthors.delete(post.id);
+    if (tweetAuthors.size >= 1000) tweetAuthors.delete(tweetAuthors.keys().next().value);
+    tweetAuthors.set(post.id,{key:post.key,seq,until:Date.now()+15*60000});
+    return old?.key !== post.key;
+  }
+  function tweetAuthor(id) {
+    const row=tweetAuthors.get(id);
+    if (state.settings.reuseTimeline && row && row.until>Date.now()) return row.key;
+  }
 
   function remove(key) {
     const old = entries.get(key);
@@ -2155,10 +2257,12 @@ function createCache(state, capacity = 2500) {
     epoch++;
     entries.clear();
     ids.clear();
+    tweetAuthors.clear();
     loadProfiles();
   }
   loadProfiles();
-  return { get, ticket, valid, reset, writeProfile, get size(){ return entries.size; },
+  return { get, ticket, valid, reset, writeProfile, rememberTweet, tweetAuthor,
+    hasAuthor:key=>entries.has(key), get size(){ return entries.size; },
     put: (row,stamp) => merge(row,'api',stamp), keyById: id => ids.get(id) };
 }
 
@@ -2166,8 +2270,8 @@ return { createCache, relationTTL };
 })();
 
 // src/metadata/profile.js
-const _m25 = (() => {
-const { extractUsers } = _m12;
+const _m26 = (() => {
+const { extractUsers } = _m13;
 
 // The fallback page can contain suggested accounts. Never pick the first
 // status counter / description in the whole HTML or mistake it for the owner.
@@ -2198,12 +2302,12 @@ return { parseProfileHtml };
 })();
 
 // src/metadata/queue.js
-const _m24 = (() => {
+const _m25 = (() => {
 const { $ } = _m3;
 const { warn } = _m4;
-const { advanced, advancedNumbers } = _m16;
+const { advanced, advancedNumbers } = _m17;
 const { gmRequest } = _m5;
-const { parseProfileHtml } = _m25;
+const { parseProfileHtml } = _m26;
 
 function createQueue(app) {
   const { state, save } = app.store;
@@ -2377,7 +2481,7 @@ return { createQueue };
 })();
 
 // src/rules/allowlist.js
-const _m28 = (() => {
+const _m29 = (() => {
 // Unknown is distinct from false. An explicit unfollow may supersede a snapshot,
 // but can never remove a user's manual exception.
 function exemption(key, lists, liveFollowing, useLive) {
@@ -2391,7 +2495,7 @@ return { exemption };
 })();
 
 // src/rules/lists.js
-const _m29 = (() => {
+const _m30 = (() => {
 function checkLists(opts, account, reasons) {
   if(opts.manualEnabled && account?.manual) reasons.push('手动导入名单');
   if (opts.cumulativeListEnabled && account?.xbluev) reasons.push('xbluev 累计名单');
@@ -2402,28 +2506,35 @@ return { checkLists };
 })();
 
 // src/rules/rate.js
-const _m30 = (() => {
+const _m31 = (() => {
 function withinScope(mode,blue,han) {
   return mode==='all' || (blue && (mode==='blue' || (mode==='zhBlue' && han)));
 }
+function dailyRate(p,now=Date.now()) {
+  if (!p.createdAt || p.statusesCount == null) return;
+  const age = (now-Date.parse(p.createdAt))/86400000;
+  if (Number.isFinite(age) && age>=0) return p.statusesCount/Math.max(1,age);
+}
 function checkRate(opts, p, reasons, now) {
-  if(opts.blueVRateEnabled && p.createdAt && p.statusesCount!=null){
-    const days=Math.max(1,(now-Date.parse(p.createdAt))/86400000);
-    const rate=p.statusesCount/days;
-    if(rate>opts.blueVRateLimit) reasons.push('日均发帖 '+rate.toFixed(1)+' > '+opts.blueVRateLimit);
+  if (!opts.blueVRateEnabled) return;
+  const rate=dailyRate(p,now);
+  if (rate>opts.blueVRateLimit) {
+    const label=rate.toFixed(2);
+    reasons.push(+label>opts.blueVRateLimit ? '日均发帖 '+label+' > '+opts.blueVRateLimit :
+      '日均发帖略高于 '+opts.blueVRateLimit);
   }
 }
 
-return { withinScope, checkRate };
+return { withinScope, dailyRate, checkRate };
 })();
 
 // src/rules/engine.js
-const _m27 = (() => {
-const { exemption } = _m28;
-const { checkLists } = _m29;
-const { compileRules, checkField } = _m17;
-const { withinScope, checkRate } = _m30;
-const { checkRegistration } = _m18;
+const _m28 = (() => {
+const { exemption } = _m29;
+const { checkLists } = _m30;
+const { compileRules, checkField } = _m18;
+const { withinScope, checkRate } = _m31;
+const { checkRegistration } = _m19;
 
 // A pure decision. Only the queue may perform IO. All enabled bio groups share
 // one field; even an incomplete record may already justify a local match.
@@ -2489,108 +2600,156 @@ return { createEngine };
 })();
 
 // src/timeline/dom.js
-const _m31 = (() => {
+const _m32 = (() => {
 const { accountKey } = _m3;
 
-// X may keep the semantic article but drop the test id, or vice versa.
-// A timeline cell can also be the post itself. Never select a cell around
-// a regular article or group multiple posts under one fallback card.
 const primary = 'article,[role="article"],[data-testid="tweet"]';
 const cards = primary+',[data-testid="cellInnerDiv"]';
 function isCard(node) {
   return node.matches(primary) || (!node.querySelector(primary) && !!node.querySelector('a[href*="/status/"] time'));
 }
 const headers = '[data-testid="User-Name"],[data-testid="UserName"]';
-const quotes = '[data-testid="quoteTweet"],blockquote,[role="link"]:not(a)';
-function belongsTo(article, node) {
-  if (node.closest(cards) !== article) return false;
-  const quote = node.closest(quotes);
-  return !quote || quote === article || !article.contains(quote);
+const textBlocks = '[data-testid="tweetText"],div[lang][dir="auto"]';
+const excluded = '[data-testid="quoteTweet"],blockquote,[data-testid="card.wrapper"],[data-testid="socialContext"]';
+const clickable = '[role="link"]:not(a)';
+const badge = '[data-testid="icon-verified"],[aria-label*="Verified account" i],svg[aria-label="Verified" i],[aria-label="已认证账号"],[aria-label="已认证帐户"],[aria-label="已認證帳戶"]';
+const clean = s => (s||'').replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g,'').trim();
+function belongsTo(article,node,header=false) {
+  if (node.closest(primary) !== (article.matches(primary) ? article : null) || node.closest(excluded)) return false;
+  // Individual handles/timestamps can themselves be clickable divs. An
+  // embedded card with its own content must never supply an outer author.
+  for (let el=node.closest(clickable); el && el!==article && article.contains(el); el=el.parentElement?.closest(clickable)) {
+    if (!header || el.querySelector(textBlocks)) return false;
+  }
+  return true;
 }
 function ownTextNode(article) {
   for (const text of article.querySelectorAll('[data-testid="tweetText"]')) {
     if (belongsTo(article,text)) return text;
   }
-  // Some layouts retain the language and direction but omit tweetText.
   for (const text of article.querySelectorAll('div[lang][dir="auto"]')) {
-    if (belongsTo(article,text) && !text.closest(headers+',a,[data-testid="card.wrapper"]')) return text;
+    if (belongsTo(article,text) && !text.closest(headers+',a')) return text;
   }
   return null;
-}
-function hasChineseBody(article) {
-  return /\p{Script=Han}/u.test(ownTextNode(article)?.textContent||'');
 }
 function localPath(link) {
   try {
     const u = new URL(link.getAttribute('href'),location.origin);
-    if (u.protocol === 'https:' && /^(?:(?:www|mobile)\.)?(?:x|twitter)\.com$/i.test(u.hostname)) return u.pathname;
+    if (/^https:\/\/(?:(?:www|mobile)\.)?(?:x|twitter)\.com$/i.test(u.origin)) return u.pathname;
   } catch { /* Ignore malformed links in partially rendered cards. */ }
   return '';
 }
-function profileHandle(root) {
+function profileHandle(root,cache) {
   if (!root) return '';
   for (const link of root.querySelectorAll('a[href]')) {
-    const h = localPath(link).match(/^\/(\w{1,15})\/?$/)?.[1];
+    const path = localPath(link);
+    const h = path.match(/^\/@?(\w{1,15})\/?$/)?.[1];
     if (h && !/^(i|search|home|explore|notifications|messages)$/i.test(h)) return h;
+    const id = path.match(/^\/i\/user\/(\d{1,24})\/?$/)?.[1];
+    if (id && cache?.keyById(id)) return cache.keyById(id);
   }
   return '';
 }
-function permalink(article, header) {
+function permalink(article,header,cache) {
   let result;
   for (const a of article.querySelectorAll('a[href*="/status/"]')) {
-    if (!belongsTo(article,a) || a.closest('[data-testid="tweetText"],div[lang][dir="auto"],[data-testid="card.wrapper"]')) continue;
+    if (!belongsTo(article,a,true) || a.closest(textBlocks)) continue;
     const time = a.querySelector('time');
     if (!time && !header?.contains(a)) continue;
-    const match = localPath(a).match(/^\/(\w{1,15})\/status\/(\d{1,24})\/?$/);
-    if (match && match[1].toLowerCase() !== 'i') {
-      if (result && result.tweetId !== match[2]) return null;
-      result = { handle:match[1], tweetId:match[2], stamp:time?.dateTime || '' };
-    }
+    const match = localPath(a).match(/^\/(\w{1,15}|i\/web)\/status\/(\d{1,24})\/?$/i);
+    if (!match) continue;
+    if (result && result.tweetId !== match[2]) return null;
+    const handle = /^i(?:\/web)?$/i.test(match[1]) ? cache?.tweetAuthor(match[2]) : match[1];
+    result = { handle, tweetId:match[2], stamp:time?.dateTime || '' };
   }
   return result;
 }
-function getAuthor(article) {
-  if (article.parentElement?.closest(primary) && article.closest(quotes)) return null;
-  if (article.closest('[data-testid="quoteTweet"],blockquote')) return null;
-  const userName = [...article.querySelectorAll(headers)].find(n => belongsTo(article,n));
-  const link = permalink(article,userName);
-  if (!link && !article.matches(primary)) return null;
-  if (!link && article.dataset.testid !== 'tweet' && !(userName && ownTextNode(article))) return null;
-  // Prefer a profile explicitly attached to the header. Never infer a user
-  // from body mentions, display text, links inside quotes or external URLs.
-  let handle = profileHandle(userName) || link?.handle;
-  if (!handle) {
-    const avatar = [...article.querySelectorAll('[data-testid="Tweet-User-Avatar"],[data-testid^="UserAvatar-Container-"]')].find(n => belongsTo(article,n));
-    handle = profileHandle(avatar);
-  }
-  if (!handle) return null;
-  const displayName = (userName?.textContent || '').split('@')[0].trim();
-  const blue = !!userName?.querySelector('[data-testid="icon-verified"],svg[aria-label*="Verified"],[aria-label*="Verified account"],[data-testid*="verified"]');
-  return { handle, displayName, blue, link:link && accountKey(link.handle) === accountKey(handle) ? link : null };
+function before(el,end) {
+  return !!end && !!(el.compareDocumentPosition(end) & 4);
 }
-function postInfo(article, author) {
+function visibleHeader(article,header,cache) {
+  const body = ownTextNode(article);
+  const time = [...article.querySelectorAll('time')].find(t => belongsTo(article,t,true));
+  const candidates = new Map();
+  const root = header || article;
+  // Read only isolated @handles in the author line. Body mentions, quoted
+  // users, repost labels and arbitrary links to a profile are never authors.
+  for (const el of root.querySelectorAll('span,bdi,[dir="ltr"],[role="link"],a[href]')) {
+    if (el.childElementCount > 3 || el.closest(textBlocks) || !belongsTo(article,el,true)) continue;
+    if (!header && ((time && !before(el,time)) || (body && !before(el,body)))) continue;
+    const handle = clean(el.textContent).match(/^@(\w{1,15})(?:\s*[·•].*)?$/)?.[1];
+    if (!handle) continue;
+    const key=accountKey(handle);
+    const a=el.closest('a[href]');
+    if (a && !localPath(a)) continue;
+    const direct = a && localPath(a).toLowerCase().replace(/\/$/,'')==='/'+key;
+    if (!header && !time && !body && !direct && !(cache?.hasAuthor(key) && el.closest('[dir="ltr"],[role="link"]'))) continue;
+    candidates.set(key,{handle,el});
+  }
+  if (candidates.size===1) return candidates.values().next().value;
+  if (candidates.size || !cache || !article.matches(primary)) return;
+  // A translated page may flatten the username into plain text. Examine
+  // only the first header, before any post text/time or nested quote. An
+  // exact author already present in this tab's response is required.
+  const walker=document.createTreeWalker(root,4);
+  let prefix='';
+  for (let node=walker.nextNode(); node && prefix.length<160; node=walker.nextNode()) {
+    const el=node.parentElement;
+    if (el.closest('time,'+textBlocks+','+excluded) || el.closest(primary)!==article) break;
+    const wrapper=el.closest(clickable);
+    if (wrapper && wrapper!==article && article.contains(wrapper) && wrapper.querySelector(textBlocks)) {
+      if (!clean(wrapper.textContent) || !clean(article.textContent).startsWith(clean(wrapper.textContent))) break;
+    }
+    prefix+=node.textContent;
+    const h=clean(prefix).match(/@(\w{1,15})(?=$|[\s·•])/);
+    if (h && cache.hasAuthor(accountKey(h[1])) && (time || body || header || /[·•]/.test(prefix))) {
+      return {handle:h[1],el};
+    }
+  }
+}
+function getAuthor(article,cache) {
+  if (article.parentElement?.closest(primary) && article.closest(clickable)) return null;
+  if (article.closest(excluded)) return null;
+  const userName = [...article.querySelectorAll(headers)].find(n => belongsTo(article,n,true));
+  const link = permalink(article,userName,cache);
+  if (!link && !article.matches(primary)) return null;
+  let handle = profileHandle(userName,cache) || link?.handle;
+  if (!handle) {
+    const avatar = [...article.querySelectorAll('[data-testid="Tweet-User-Avatar"],[data-testid^="UserAvatar-Container-"]')].find(n => belongsTo(article,n,true));
+    handle = profileHandle(avatar,cache);
+  }
+  const visible = !handle ? visibleHeader(article,userName,cache) : null;
+  handle ||= visible?.handle;
+  if (!handle) return null;
+  const displayName = clean((userName?.textContent || '').split('@')[0]);
+  const blue = !!userName?.querySelector(badge) || (!userName && [...article.querySelectorAll(badge)].some(n =>
+    belongsTo(article,n,true) && !n.closest(textBlocks) && (!visible || before(n,visible.el))));
+  const matched = link && (!link.handle || accountKey(link.handle)===accountKey(handle));
+  return {handle,displayName,blue,link:matched ? link : null};
+}
+function postInfo(article,author) {
   const handle = accountKey(author.handle);
   const tweetId = author.link?.tweetId || '';
   const node = ownTextNode(article);
   const body = node?.textContent || node?.innerText || '';
-  const stamp = author.link?.stamp || [...article.querySelectorAll('time')].find(t => belongsTo(article,t))?.dateTime || '';
+  const stamp = author.link?.stamp || [...article.querySelectorAll('time')].find(t => belongsTo(article,t,true))?.dateTime || '';
   const text = body.normalize('NFKC').replace(/(显示更多|Show more)\s*$/i,'').replace(/[\s\u200b-\u200d]/g,'');
   const fingerprint = text||stamp ? JSON.stringify([handle,stamp,text]) : '';
   const id = tweetId ? 'id:'+tweetId : stamp ? handle+'@'+stamp : fingerprint;
-  return {id, tweetId, fingerprint, body, handle, stamp};
+  return {id,tweetId,fingerprint,body,handle,stamp};
 }
 
-return { cards, isCard, ownTextNode, hasChineseBody, getAuthor, postInfo };
+return { cards, isCard, ownTextNode, getAuthor, postInfo };
 })();
 
 // src/timeline/controller.js
-const _m26 = (() => {
-const { createEarlyFilter } = _m22;
+const _m27 = (() => {
+const { createEarlyFilter } = _m23;
 const { accountKey } = _m3;
 const { warn } = _m4;
 const { note } = _m9;
-const { createEngine } = _m27;
-const { cards, isCard, hasChineseBody, getAuthor, postInfo } = _m31;
+const { createEngine } = _m28;
+const { cards, isCard, getAuthor, postInfo } = _m32;
 
 function createTimeline(app) {
   const { state } = app.store;
@@ -2610,7 +2769,7 @@ function createTimeline(app) {
   }
   function revealOne(article,record){
     if(!record?.hidden||articles.get(article)!==record||!article.isConnected)return false;
-    const current=getAuthor(article);
+    const current=getAuthor(article,cache);
     if(!current)return false;
     const fresh=postInfo(article,current);
     if(fresh.handle!==record.handle || (record.tweetId && fresh.tweetId!==record.tweetId))return false;
@@ -2674,16 +2833,18 @@ function createTimeline(app) {
   const immediate = () => state.settings.enabled && state.settings.earlyFilter;
 
   function prepare(posts,seq) {
-    if (!immediate() || !state.settings.reuseTimeline) return;
+    if (!state.settings.enabled || !state.settings.reuseTimeline) return;
     for (const post of posts) {
-      if (early.prepare(post,seq,decide)) changed(post.key);
+      const learned = cache.rememberTweet(post,seq);
+      const planned = immediate() && post.body !== undefined && early.prepare(post,seq,decide);
+      if (learned || planned) changed(post.key);
     }
   }
 
   function decision(article,author,info) {
     const post = {
       key: info.handle, name: author.displayName+' @'+author.handle,
-      blue: author.blue, body: info.body, han: hasChineseBody(article)
+      blue: author.blue, body: info.body, han: /\p{Script=Han}/u.test(info.body)
     };
     const plan = immediate() && state.settings.reuseTimeline ? early.lookup(info) : undefined;
     return decide(post,cache.get(post.key),Date.now(),plan);
@@ -2695,7 +2856,7 @@ function createTimeline(app) {
     if (!article.isConnected || !state.settings.enabled) return false;
     const record = articles.get(article);
     if (!record || record.open || record.hidden || revealed.has(record.id)) return false;
-    const author = getAuthor(article);
+    const author = getAuthor(article,cache);
     if (!author || accountKey(author.handle) !== key) return false;
     const info = postInfo(article,author);
     return info.id === record.id && !!decision(article,author,info).needsRequest;
@@ -2712,7 +2873,7 @@ function createTimeline(app) {
         app.queue.prune(pending);
         for (const article of document.querySelectorAll(cards)) {
           const rec = articles.get(article);
-          if (rec && pending.has(rec.handle)) evaluateArticle(article,true);
+          if (rec ? pending.has(rec.handle) : isCard(article)) evaluateArticle(article,true);
         }
       } catch (e) { warn('刷新作者资料',e); }
       finally { pending.clear(); }
@@ -2730,7 +2891,7 @@ function createTimeline(app) {
     if (!state.settings.enabled) {restore(article,record); return}
     if (!isCard(article)) {restore(article,record); return}
     if (sample) sample.total++;
-    const author=getAuthor(article);
+    const author=getAuthor(article,cache);
     if (!author?.handle) {restore(article,record); return}
     const info=postInfo(article,author);
     if (sample) sample.recognized++;
@@ -2872,12 +3033,12 @@ return { createTimeline };
 })();
 
 // src/core/config.js
-const _m33 = (() => {
+const _m34 = (() => {
 const { norm, accountKey, download } = _m3;
-const { DEFAULTS, prefs09, advanced, advancedNumbers } = _m16;
-const { validTargets, groupTargets, readTargets, defaultCrypto, defaultFollow, legacyTargets } = _m17;
-const { validSnapshot } = _m14;
-const { registrationDefaults, validRegistration } = _m18;
+const { DEFAULTS, prefs09, advanced, advancedNumbers } = _m17;
+const { validTargets, groupTargets, readTargets, defaultCrypto, defaultFollow, legacyTargets } = _m18;
+const { validSnapshot } = _m15;
+const { registrationDefaults, validRegistration } = _m19;
 const { readBoardStats } = _m8;
 
 const configType='x-timeline-filter';
@@ -2888,7 +3049,7 @@ function exportConfig(dock, state, snapshot) {
   const settings=Object.fromEntries(configKeys.map(k=>[k,state.settings[k]]));
   const day=new Date().toISOString().slice(0,10);
   download('x-timeline-filter-config-'+day+'.json',{
-    type:configType,format:4,version:'2.4.1',exportedAt:new Date().toISOString(),
+    type:configType,format:4,version:'2.4.2',exportedAt:new Date().toISOString(),
     settings,dock,cryptoTargets:state.cryptoTargets,followBaitTargets:state.followBaitTargets,
     cryptoTerms:state.cryptoTerms,followBaitTerms:state.followBaitTerms,
     groups:state.groups,whitelist:state.whitelist,following:snapshot,accounts:state.accounts,
@@ -2984,7 +3145,7 @@ return { exportConfig, parseConfig, scopeNames, rateWarning };
 })();
 
 // src/ui/theme.js
-const _m34 = (() => {
+const _m35 = (() => {
 function createTheme(state) {
   // Prefer X's rendered canvas (including its dim palette), then the browser preference.
   function pageTheme(){
@@ -3020,10 +3181,10 @@ return { createTheme };
 })();
 
 // src/ui/keywords.js
-const _m35 = (() => {
+const _m36 = (() => {
 const { $, norm, parseTerms, download } = _m3;
 const { bind } = _m9;
-const { fieldNames, groupTargets, readTargets } = _m17;
+const { fieldNames, groupTargets, readTargets } = _m18;
 
 function createEditor(mark) {
   const fieldsOf=card=>[...card.querySelectorAll('[data-field]:checked')].map(el=>el.value);
@@ -3148,7 +3309,7 @@ return { createEditor };
 })();
 
 // src/ui/dock.js
-const _m36 = (() => {
+const _m37 = (() => {
 const { $ } = _m3;
 const { warn } = _m4;
 
@@ -3252,9 +3413,28 @@ return { dockKey, wireDock };
 })();
 
 // src/ui/resources.js
-const _m37 = (() => {
+const _m38 = (() => {
 const { $ } = _m3;
 const { bind, note } = _m9;
+const { cards, isCard } = _m32;
+const { loginIdentity } = _m11;
+
+// A screenshot of this summary contains counts only, never account names,
+// links, response bodies, user ids or the contents of a post.
+function structureReport() {
+  const nodes=[...document.querySelectorAll(cards)].filter(isCard);
+  const count=selector=>nodes.filter(n=>n.querySelector(selector)).length;
+  const identity=loginIdentity();
+  return [
+    '登录账号'+(identity.conflict?'线索冲突':identity.user?'已识别':'未识别'),
+    '卡片 '+nodes.length,
+    '作者栏 '+count('[data-testid="User-Name"],[data-testid="UserName"]'),
+    '时间 '+count('time'),
+    '帖子链接 '+count('a[href*="/status/"]'),
+    '含 @ '+nodes.filter(n=>/@\w/.test(n.textContent)).length,
+    '正文 '+count('[data-testid="tweetText"],div[dir="auto"][lang]')
+  ].join(' · ');
+}
 
 function resourcesMarkup() {
   const tile = (id,label) => '<div><strong id="xtf-m-'+id+'">0</strong><small>'+label+'</small></div>';
@@ -3285,7 +3465,8 @@ function resourcesMarkup() {
     <small id="xtf-m-hint"></small>
     <small>首页只统计成功读取的响应，含刷新、预加载和翻页。作者主页请求单独计数。</small>
     <small>按帖去重。直接屏蔽数不代表 X 少算的浏览量。首次命中率只统计需要检查作者资料的帖子，表示初次检查时资料已够用的比例。主页正文量不含 X 原有流量。</small>
-    <div class="xtf-actions"><button id="xtf-reset-metrics">重置本页统计</button></div>`;
+    <div class="xtf-actions"><button id="xtf-structure">检查页面结构</button><button id="xtf-reset-metrics">重置本页统计</button></div>
+    <small id="xtf-m-structure" role="status"></small>`;
 }
 
 function createResources(app) {
@@ -3325,12 +3506,13 @@ function createResources(app) {
     set('scan',(opts.enabled ? clock(time) : '已停用')+' / '+clock(lastHit));
     set('visible',opts.enabled ? recognized+' / '+total : '—');
     set('hint',!opts.enabled ? '过滤已关闭。' : time && !total ? '当前页面未检测到帖子卡片。'
-      : total && !recognized ? '已找到卡片，但未识别到作者。请查看报错日志。'
+      : total && !recognized ? '已找到卡片，但未识别到作者。可点击下方「检查页面结构」。'
       : !opts.reuseTimeline ? '复用已关闭，可在高级设置中开启。'
       : !active ? '页面响应不可用，已回退到网页和主页缓存。'
       : (n('rows') ? '正在监听 '+app.hooks().join('、')+'。' : '暂未读到账号资料，仍按网页过滤。可尝试向下滚动。'));
   }
   function bindResources() {
+    bind($('structure'),'click','检查页面结构',()=>set('structure',structureReport()));
     bind($('resources'),'toggle','资源统计',renderResources);
     bind($('reset-metrics'),'click','重置统计',() => {
       app.metrics.reset();
@@ -3345,11 +3527,71 @@ function createResources(app) {
 return { resourcesMarkup, createResources };
 })();
 
+// src/ui/rate-check.js
+const _m39 = (() => {
+const { $, accountKey } = _m3;
+const { bind } = _m9;
+const { cards, isCard, getAuthor, postInfo } = _m32;
+const { dailyRate } = _m31;
+const { exemption } = _m29;
+
+// Inspect saved rules against this tab's actual user data. No lookup, post
+// mutation, new log or request budget is involved.
+function explainRate(app,key) {
+  const opts = app.store.state.settings;
+  const data = app.cache.get(key);
+  const posts = [];
+  for (const el of document.querySelectorAll(cards)) {
+    if (!isCard(el)) continue;
+    const author = getAuthor(el,app.cache);
+    if (!author || accountKey(author.handle)!==key) continue;
+    const info = postInfo(el,author);
+    posts.push({blue:data.blueVerified ?? author.blue,han:/\p{Script=Han}/u.test(info.body)});
+  }
+  const rate = dailyRate(data);
+  const lines = ['@'+key+' · 本页识别到 '+posts.length+' 条帖子'];
+  if (rate!=null) {
+    lines.push(data.statusesCount+' 帖 · '+new Date(data.createdAt).toLocaleDateString('zh-CN')+' 注册');
+    lines.push('日均 '+rate.toFixed(2)+' 条 · 阈值 > '+opts.blueVRateLimit);
+  }
+  const skip=exemption(key,app.following,data.following,opts.liveFollowing);
+  const why={self:'当前登录账号',manual:'手填白名单',live:'已关注',snapshot:'已导入的关注名单'};
+  if (!opts.enabled || !opts.blueVRateEnabled) lines.push(!opts.enabled?'过滤已停用':'发帖量屏蔽未开启');
+  else if (skip) lines.push(why[skip]+'，优先放行');
+  else if (opts.rateScope!=='all' && (data.blueVerified===false || (posts.length && !posts.some(p=>p.blue)))) {
+    lines.push('未识别为蓝V，不在扫描范围内');
+  } else if (opts.rateScope==='zhBlue' && posts.length && !posts.some(p=>p.blue && p.han)) {
+    lines.push('本页未识别到该作者的中文蓝V帖子');
+  } else if (rate==null) {
+    const missing = [!data.createdAt && '注册时间',data.statusesCount==null && '总帖数'].filter(Boolean).join('、');
+    lines.push('缺少'+missing+'，暂时无法计算日均');
+  } else if (rate<=opts.blueVRateLimit) lines.push('未超过阈值，发帖量规则不屏蔽');
+  else if (!posts.length) lines.push('超过阈值，尚未识别到可检查的帖子');
+  else lines.push('符合发帖量屏蔽条件');
+  return lines.join('\n');
+}
+function bindRateCheck(app,isDirty) {
+  const input=$('check-handle'), output=$('rate-result');
+  input.addEventListener('input',()=>{output.textContent='';});
+  const run=()=>{
+    const profile=location.pathname.match(/^\/(\w{1,15})(?:\/(?:with_replies|media|status\/\d+))?\/?$/)?.[1];
+    const fallback=profile && !/^(?:home|i|explore|settings|search|messages|notifications|compose)$/i.test(profile) ? profile : '';
+    const key=accountKey(input.value.trim() || fallback);
+    output.textContent=/^\w{1,15}$/.test(key) ?
+      (isDirty()?'按已保存的规则检查。\n':'')+explainRate(app,key) : '请输入 @用户名，或在作者主页直接检查';
+  };
+  bind($('check-rate'),'click','检查发帖量',run);
+  bind(input,'keydown','检查发帖量',e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();run();}});
+}
+
+return { bindRateCheck };
+})();
+
 // src/ui/registration.js
-const _m38 = (() => {
+const _m40 = (() => {
 const { $ } = _m3;
 const { note } = _m9;
-const { registrationModes, validRegistration } = _m18;
+const { registrationModes, validRegistration } = _m19;
 
 function registrationMarkup(toggle) {
   const options = Object.entries(registrationModes).map(([value,label]) =>
@@ -3430,20 +3672,21 @@ return { registrationMarkup, syncRegistration, fillRegistration, readRegistratio
 })();
 
 // src/ui/panel.js
-const _m32 = (() => {
+const _m33 = (() => {
 const { $, parseTerms, download } = _m3;
 const { setAlertPrefs, primeAudio, chime, listenAudio, errors } = _m4;
-const { writeBoardState, advanced, advancedNumbers, prefs09 } = _m16;
-const { scopeNames, rateWarning, exportConfig, parseConfig } = _m33;
+const { writeBoardState, advanced, advancedNumbers, prefs09 } = _m17;
+const { scopeNames, rateWarning, exportConfig, parseConfig } = _m34;
 const { note, bind, clearNote } = _m9;
-const { createTheme } = _m34;
-const { createEditor } = _m35;
-const { dockKey, wireDock } = _m36;
+const { createTheme } = _m35;
+const { createEditor } = _m36;
+const { dockKey, wireDock } = _m37;
 const { currentUser } = _m10;
-const { followKey, pendingKey } = _m14;
-const { createResources, resourcesMarkup } = _m37;
-const { registrationLabel } = _m18;
-const { registrationMarkup, syncRegistration, fillRegistration, readRegistration } = _m38;
+const { followKey, pendingKey } = _m15;
+const { createResources, resourcesMarkup } = _m38;
+const { bindRateCheck } = _m39;
+const { registrationLabel } = _m19;
+const { registrationMarkup, syncRegistration, fillRegistration, readRegistration } = _m40;
 const { boards, schedule } = _m8;
 
 function createUI(app) {
@@ -3540,8 +3783,14 @@ function createUI(app) {
               ${radio('scope','all','全量扫描（含非蓝V）')}
             </fieldset>
             <div role="alert" id="xtf-rate-warning" hidden>⚠ ${rateWarning}</div>
-            <small>简介查询也遵循所选范围。名单、昵称和正文仍对所有账号生效。</small>
+            <small>日均按总帖数除以注册至今天数计算，注册不足一天按一天算。简介查询也遵循所选范围。</small>
           </div>
+          <div class="xtf-row" id="xtf-rate-check">
+            <input type="text" id="xtf-check-handle" autocomplete="off" spellcheck="false" placeholder="@用户名或留空查当前主页" aria-label="检查发帖量的账号">
+            <button type="button" id="xtf-check-rate">检查发帖量</button>
+          </div>
+          <small id="xtf-rate-result" role="status"></small>
+          <small>仅使用本页资料，不发起额外请求。检查结果只针对发帖量规则。</small>
         `)}
         ${section('registration','注册时间过滤','registration-stat','M4 5h16v16H4z M8 3v4 M16 3v4 M4 10h16 M8 15h3',registrationMarkup(toggle))}
         ${section('display','屏蔽方式','display-stat','M2 12Q12 -3 22 12Q12 27 2 12Z M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',`
@@ -3635,7 +3884,8 @@ function createUI(app) {
     const mark=()=>{
       dirty=true;clearNote();$('note').textContent='有未保存的更改';
     };
-    panel.addEventListener('input',e=>{if(e.target.type!=='file')mark()});
+    panel.addEventListener('input',e=>{if(e.target.type!=='file' && e.target!==$('check-handle'))mark()});
+    bindRateCheck(app,()=>dirty);
     const { readGroups, showGroups } = createEditor(mark);
     $('early').setAttribute('aria-describedby','xtf-early-hint');
     const toggles={'early':'earlyFilter','reuse':'reuseTimeline','live':'liveFollowing','sound':'errorSound','pause':'pauseProfiles','enabled':'enabled','list':'cumulativeListEnabled','xbangdan':'xbangdanListEnabled',
@@ -3819,7 +4069,7 @@ return { createUI };
 })();
 
 // src/ui/panel.css
-const _m39 = (() => {
+const _m41 = (() => {
 const css = `
 #xtf-panel,#xtf-logo-button{position:fixed;z-index:99999;color:#e7e9ea;background:#000;
   border:1px solid #2f3336;border-radius:20px;box-shadow:0 8px 38px #0008,0 0 14px #ffffff14;
@@ -3873,6 +4123,9 @@ const css = `
   display:block;background:#080a0b;border:1px solid #374149;border-radius:9px;padding:8px 9px;
   margin:7px 0;width:100%;font-size:13px;line-height:1.5}
 #xtf-panel input[type=number]{width:83px;margin:0}
+#xtf-panel #xtf-rate-check input{min-width:0;font-size:12px}
+#xtf-panel #xtf-rate-check button{flex:none;padding:8px 10px}
+#xtf-panel #xtf-rate-result:not(:empty){white-space:pre-line;margin:4px 0 8px;color:inherit;font-variant-numeric:tabular-nums}
 #xtf-panel #xtf-registration summary{white-space:nowrap}
 #xtf-panel #xtf-registration-stat{min-width:0;white-space:normal;word-break:keep-all;overflow-wrap:anywhere;text-align:right;text-wrap:balance}
 #xtf-panel #xtf-reg-options{margin-top:5px;font-size:13px}
@@ -3999,18 +4252,18 @@ return { css };
 (() => {
 const { createRankings } = _m2;
 const { prepareFollowWorker, launchFollowWorker, currentUser } = _m10;
-const { createFollowing } = _m14;
+const { createFollowing } = _m15;
 const { $ } = _m3;
-const { openStore } = _m16;
+const { openStore } = _m17;
 const { readErrors, warn } = _m4;
-const { createMetrics } = _m20;
-const { observeResponses } = _m21;
-const { createCache } = _m23;
-const { createQueue } = _m24;
-const { createTimeline } = _m26;
-const { cards } = _m31;
-const { createUI } = _m32;
-const { css } = _m39;
+const { createMetrics } = _m21;
+const { observeResponses } = _m22;
+const { createCache } = _m24;
+const { createQueue } = _m25;
+const { createTimeline } = _m27;
+const { cards } = _m32;
+const { createUI } = _m33;
+const { css } = _m41;
 
 function main(popupReader) {
   readErrors();

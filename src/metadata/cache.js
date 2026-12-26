@@ -9,11 +9,27 @@ const relationTTL = 15 * 60 * 1000;
 function createCache(state, capacity = 2500) {
   const entries = new Map();
   const ids = new Map();
+  const tweetAuthors = new Map();
   let serial = 0;
   let epoch = 0;
   const ticket = () => ({ epoch, seq: ++serial });
   const valid = t => t?.epoch === epoch;
   const ttl = () => state.settings.profileCacheHours * 3600000;
+
+  // A generic /i/status/ID URL contains no handle. Join on this exact ID
+  // only. No text, profile data or prefetch counters are persisted here.
+  function rememberTweet(post,seq) {
+    const old = tweetAuthors.get(post.id);
+    if (old && old.seq > seq) return false;
+    tweetAuthors.delete(post.id);
+    if (tweetAuthors.size >= 1000) tweetAuthors.delete(tweetAuthors.keys().next().value);
+    tweetAuthors.set(post.id,{key:post.key,seq,until:Date.now()+15*60000});
+    return old?.key !== post.key;
+  }
+  function tweetAuthor(id) {
+    const row=tweetAuthors.get(id);
+    if (state.settings.reuseTimeline && row && row.until>Date.now()) return row.key;
+  }
 
   function remove(key) {
     const old = entries.get(key);
@@ -128,10 +144,12 @@ function createCache(state, capacity = 2500) {
     epoch++;
     entries.clear();
     ids.clear();
+    tweetAuthors.clear();
     loadProfiles();
   }
   loadProfiles();
-  return { get, ticket, valid, reset, writeProfile, get size(){ return entries.size; },
+  return { get, ticket, valid, reset, writeProfile, rememberTweet, tweetAuthor,
+    hasAuthor:key=>entries.has(key), get size(){ return entries.size; },
     put: (row,stamp) => merge(row,'api',stamp), keyById: id => ids.get(id) };
 }
 

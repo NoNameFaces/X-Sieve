@@ -1,3 +1,4 @@
+import { currentUser } from "./identity.js";
 import { delay } from "../core/util.js";
 import { warn } from "../core/alerts.js";
 import { listenFollowing } from "./web.js";
@@ -5,14 +6,6 @@ import { listenFollowing } from "./web.js";
 // Read only the logged-in user's profile and Following tab. No cookies or API tokens.
 const followJobKey='xtf_follow_job_08';
 const followExpiry=45*60000;
-function currentUser(){
-  const profile=document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
-  const a=profile?.getAttribute('href')?.match(/^(?:https:\/\/(?:x|twitter)\.com)?\/(\w{1,15})\/?(?:[?#].*)?$/i)?.[1]?.toLowerCase();
-  const switcher=document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
-  const b=[...switcher?.querySelectorAll('span')||[]].map(x=>x.textContent.trim()).find(s=>/^@\w{1,15}$/.test(s))?.slice(1).toLowerCase();
-  if(a&&b&&a!==b)return '';
-  return a||b||'';
-}
 function readFollowingCount(owner){
   const root=document.querySelector('[data-testid="primaryColumn"]')||document.querySelector('main');
   const a=[...root?.querySelectorAll('a[href]')||[]].find(el=>!el.closest('article') &&

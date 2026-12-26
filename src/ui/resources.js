@@ -1,5 +1,24 @@
 import { $ } from "../core/util.js";
 import { bind, note } from "./base.js";
+import { cards, isCard } from "../timeline/dom.js";
+import { loginIdentity } from "../following/identity.js";
+
+// A screenshot of this summary contains counts only, never account names,
+// links, response bodies, user ids or the contents of a post.
+function structureReport() {
+  const nodes=[...document.querySelectorAll(cards)].filter(isCard);
+  const count=selector=>nodes.filter(n=>n.querySelector(selector)).length;
+  const identity=loginIdentity();
+  return [
+    '登录账号'+(identity.conflict?'线索冲突':identity.user?'已识别':'未识别'),
+    '卡片 '+nodes.length,
+    '作者栏 '+count('[data-testid="User-Name"],[data-testid="UserName"]'),
+    '时间 '+count('time'),
+    '帖子链接 '+count('a[href*="/status/"]'),
+    '含 @ '+nodes.filter(n=>/@\w/.test(n.textContent)).length,
+    '正文 '+count('[data-testid="tweetText"],div[dir="auto"][lang]')
+  ].join(' · ');
+}
 
 function resourcesMarkup() {
   const tile = (id,label) => '<div><strong id="xtf-m-'+id+'">0</strong><small>'+label+'</small></div>';
@@ -30,7 +49,8 @@ function resourcesMarkup() {
     <small id="xtf-m-hint"></small>
     <small>首页只统计成功读取的响应，含刷新、预加载和翻页。作者主页请求单独计数。</small>
     <small>按帖去重。直接屏蔽数不代表 X 少算的浏览量。首次命中率只统计需要检查作者资料的帖子，表示初次检查时资料已够用的比例。主页正文量不含 X 原有流量。</small>
-    <div class="xtf-actions"><button id="xtf-reset-metrics">重置本页统计</button></div>`;
+    <div class="xtf-actions"><button id="xtf-structure">检查页面结构</button><button id="xtf-reset-metrics">重置本页统计</button></div>
+    <small id="xtf-m-structure" role="status"></small>`;
 }
 
 function createResources(app) {
@@ -70,12 +90,13 @@ function createResources(app) {
     set('scan',(opts.enabled ? clock(time) : '已停用')+' / '+clock(lastHit));
     set('visible',opts.enabled ? recognized+' / '+total : '—');
     set('hint',!opts.enabled ? '过滤已关闭。' : time && !total ? '当前页面未检测到帖子卡片。'
-      : total && !recognized ? '已找到卡片，但未识别到作者。请查看报错日志。'
+      : total && !recognized ? '已找到卡片，但未识别到作者。可点击下方「检查页面结构」。'
       : !opts.reuseTimeline ? '复用已关闭，可在高级设置中开启。'
       : !active ? '页面响应不可用，已回退到网页和主页缓存。'
       : (n('rows') ? '正在监听 '+app.hooks().join('、')+'。' : '暂未读到账号资料，仍按网页过滤。可尝试向下滚动。'));
   }
   function bindResources() {
+    bind($('structure'),'click','检查页面结构',()=>set('structure',structureReport()));
     bind($('resources'),'toggle','资源统计',renderResources);
     bind($('reset-metrics'),'click','重置统计',() => {
       app.metrics.reset();
