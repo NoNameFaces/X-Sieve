@@ -88,20 +88,48 @@ function createTimeline(app) {
 
   function prepare(posts,seq) {
     if (!state.settings.enabled || !state.settings.reuseTimeline) return;
+    let hits = 0;
     for (const post of posts) {
       const learned = cache.rememberTweet(post,seq);
       const planned = immediate() && post.body !== undefined && early.prepare(post,seq,decide);
+      if (app.debug && planned && early.lookup({tweetId:post.id,handle:post.key})) hits++;
       if (learned || planned) changed(post.key);
     }
+    return hits;
   }
 
-  function decision(article,author,info) {
+  function decision(article,author,info,trace) {
     const post = {
       key: info.handle, name: author.displayName+' @'+author.handle,
       blue: author.blue, body: info.body, han: /\p{Script=Han}/u.test(info.body)
     };
     const plan = immediate() && state.settings.reuseTimeline ? early.lookup(info) : undefined;
-    return decide(post,cache.get(post.key),Date.now(),plan);
+    const data = cache.get(post.key), now = Date.now();
+    if (trace) Object.assign(trace,{data,now,plan:!!plan,blue:author.blue,hasBody:!!info.body});
+    return decide(post,data,now,plan,trace);
+  }
+
+  // Opening diagnostics is read-only. Use the live engine but never schedule
+  // a lookup, mutate the post, refresh its scan timer or write a filter log.
+  function inspect(debug) {
+    if (!state.settings.enabled) return;
+    for (const article of document.querySelectorAll(cards)) {
+      try {
+        if (!isCard(article)) continue;
+        const author=getAuthor(article,cache);
+        if (!author?.handle) { debug.unknown(article,true); continue; }
+        const info=postInfo(article,author);
+        const record=articles.get(article);
+        if ((record?.id===info.id && record.open) || revealed.has(info.id)) {
+          debug.opened(article,record,true);
+          continue;
+        }
+        const trace={};
+        const result=decision(article,author,info,trace);
+        const queue=result.needsRequest ? app.queue.queueStatus(info.handle) : '';
+        debug.decision(article,record,trace,result,queue,true);
+      } catch { debug.event('异常','读取卡片快照失败'); }
+    }
   }
 
   // Revalidate inside the rate-limit lock. The virtualized element may now
@@ -137,7 +165,10 @@ function createTimeline(app) {
   }
 
   function evaluateArticle(article,force = false,localOnly = false,sample) {
-    try { return checkArticle(article,force,localOnly,sample); } catch (e) { warn('过滤推文',e); }
+    try { return checkArticle(article,force,localOnly,sample); } catch (e) {
+      app.debug?.event('异常','卡片判定失败');
+      warn('过滤推文',e);
+    }
   }
   function checkArticle(article,force,localOnly,sample) {
     if (article.nodeType !== 1 || !article.isConnected) return;
@@ -146,7 +177,7 @@ function createTimeline(app) {
     if (!isCard(article)) {restore(article,record); return}
     if (sample) sample.total++;
     const author=getAuthor(article,cache);
-    if (!author?.handle) {restore(article,record); return}
+    if (!author?.handle) {restore(article,record); app.debug?.unknown(article); return}
     const info=postInfo(article,author);
     if (sample) sample.recognized++;
     // A partially rendered tweet may receive its permalink after the user opens it.
@@ -167,6 +198,7 @@ function createTimeline(app) {
     metrics.once('authors',info.handle);
     if (record.open || revealed.has(info.id)) {
       if (record.hidden) restore(article,record);
+      app.debug?.opened(article,record);
       return;
     }
     const broken = record.hidden && (article.style.display !== 'none' ||
@@ -174,7 +206,8 @@ function createTimeline(app) {
        (!record.placeholder?.isConnected || record.placeholder.nextElementSibling!==article)));
     if (!force && !broken && Date.now()-record.checked < 5000) return;
     record.checked = Date.now();
-    const result = decision(article,author,info);
+    const trace = app.debug ? {} : undefined;
+    const result = decision(article,author,info,trace);
     if (result.skip === 'live') metrics.once('live',record.metricId);
     if (result.source) {
       const first = metrics.once('eligible',record.metricId);
@@ -186,6 +219,7 @@ function createTimeline(app) {
 
     const reasons = [...new Set(result.reasons)];
     const label = reasons.join('、');
+    if (!result.needsRequest) app.debug?.decision(article,record,trace,result);
     if (record.hidden && (broken || !reasons.length || record.label !== label)) restore(article,record);
     if (reasons.length) {
       if (!record.hidden) {
@@ -194,16 +228,21 @@ function createTimeline(app) {
         if (!record.hidden) return;
         if (localOnly) metrics.once('early',record.metricId);
         if (metrics.once('filtered',record.metricId)) status.lastHit = Date.now();
-        try { app.store.logs.add(author,reasons,article,info); }
-        catch (e) { warn('记录屏蔽日志',e); }
+        const report=app.debug?.logReporter(article);
+        try { app.store.logs.add(author,reasons,article,info,report); }
+        catch (e) { report?.('保存失败'); warn('记录屏蔽日志',e); }
       } else {
         metrics.once('filtered',record.metricId);
       }
     } else if (result.needsRequest) {
       // A partly constructed card must never create extra profile traffic.
       // Re-check it after the normal batching interval before starting any I/O.
-      if (localOnly) return true;
-      app.queue.enqueue(info.handle,article);
+      if (localOnly) {
+        app.debug?.decision(article,record,trace,result,'等待复查');
+        return true;
+      }
+      const queue=app.queue.enqueue(info.handle,article);
+      app.debug?.decision(article,record,trace,result,queue);
     }
   }
   function reprocessTimeline() {
@@ -239,7 +278,7 @@ function createTimeline(app) {
       const dirtyArticles = new Set();
       for (const m of mutations) {
         const target = m.target && (m.target.nodeType === 1 ? m.target : m.target.parentElement);
-        if (target?.closest?.('#xtf-panel')) continue;
+        if (target?.closest?.('#xtf-panel,#xtf-debug')) continue;
         const ownerArticle = target?.closest?.(cards);
         if (ownerArticle) {
           const record=articles.get(ownerArticle);
@@ -280,7 +319,7 @@ function createTimeline(app) {
     });
     observer.observe(document, { childList: true, subtree: true, characterData: true, attributes:true, attributeFilter:["href","data-testid","role"] });
   }
-  return { scan, watch, status, prepare, changed, stillNeeds, reprocessTimeline, revealLoaded, restoreRules };
+  return { scan, watch, status, prepare, changed, stillNeeds, reprocessTimeline, revealLoaded, restoreRules, inspect };
 }
 
 export { createTimeline };

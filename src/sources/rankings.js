@@ -79,6 +79,8 @@ function createRankings(app, { request = gmRequest, pause = delay, random = Math
         state[spec.result] = '失败 · '+reason+'，保留旧名单';
       }
       const ok = save('boards');
+      app.debug?.event('榜单',spec.name+' · '+(ok===false ? '保存失败' :
+        count ? '已收 '+count+' · 新增 '+added : '更新失败，保留旧名单'));
       token = state.boardToken;
       return ok !== false;
     }

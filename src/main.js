@@ -56,21 +56,33 @@ function main(popupReader) {
       const page = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
       app.hooks = observeResponses(page,{
         metrics, keyById: cache.keyById,
+        diagnose:message=>app.debug?.event('API',message),
         begin(action) {
           if (!listening) return null;
           if (started) app.following.refreshActor();
-          if (switching) return null;
+          if (switching) {
+            app.debug?.event('API','等待重新确认登录账号');
+            return null;
+          }
           return { ...cache.ticket(), owner: started ? owner : currentUser() || owner, action, early: state.settings.earlyFilter };
         },
         accept(stamp,rows,posts) {
           if (started) app.following.refreshActor();
-          if (!listening || !cache.valid(stamp)) return false;
+          if (!listening || !cache.valid(stamp)) {
+            app.debug?.event('API','忽略已失效的响应');
+            return false;
+          }
           const nowUser = started ? owner : currentUser() || owner;
-          if (stamp.owner && nowUser && stamp.owner !== nowUser) return false;
-          if (posts.length) app.timeline.prepare(posts,stamp.seq);
+          if (stamp.owner && nowUser && stamp.owner !== nowUser) {
+            app.debug?.event('API','账号已切换，忽略旧响应');
+            return false;
+          }
+          const hits = posts.length ? app.timeline.prepare(posts,stamp.seq) : 0;
           for (const row of rows) {
             if (cache.put(row,stamp) && started) app.timeline.changed(row.key);
           }
+          app.debug?.event('API',(stamp.home?'首页':'响应')+' · 资料 '+rows.length+' · 帖子映射 '+posts.length+
+            (stamp.early?' · 本地规则预命中 '+hits:''));
           return true;
         }
       });

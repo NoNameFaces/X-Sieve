@@ -11,12 +11,29 @@ const excluded = '[data-testid="quoteTweet"],blockquote,[data-testid="card.wrapp
 const clickable = '[role="link"]:not(a)';
 const badge = '[data-testid="icon-verified"],[aria-label*="Verified account" i],svg[aria-label="Verified" i],[aria-label="已认证账号"],[aria-label="已认证帐户"],[aria-label="已認證帳戶"]';
 const clean = s => (s||'').replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g,'').trim();
+// A clickable container can be the entire post. Require a complete outer
+// author line and its own actions. A nested quote or a clickable preview
+// without these signals is never sufficient, even with a cached author.
+function wrapsPost(article,el) {
+  if (!article.matches(primary)) return false;
+  for (let part=el; part!==article; part=part.parentElement) {
+    if (part.parentElement.childElementCount!==1) return false;
+  }
+  const own = n => n.closest(primary)===article && !n.closest(excluded) && n.closest(clickable)===el;
+  const action = el.querySelector('[data-testid="reply"],[data-testid="retweet"],[data-testid="like"],[data-testid="unlike"]');
+  const head = el.querySelector(headers);
+  if (!action || !head || !own(action) || !own(head)) return false;
+  const name=profileHandle(head);
+  const link=head.querySelector('a[href*="/status/"] time')?.closest('a');
+  return !!name && !!link && own(link) &&
+    localPath(link).match(/^\/(\w{1,15})\/status\/\d{1,24}\/?$/)?.[1].toLowerCase()===name.toLowerCase();
+}
 function belongsTo(article,node,header=false) {
   if (node.closest(primary) !== (article.matches(primary) ? article : null) || node.closest(excluded)) return false;
   // Individual handles/timestamps can themselves be clickable divs. An
   // embedded card with its own content must never supply an outer author.
   for (let el=node.closest(clickable); el && el!==article && article.contains(el); el=el.parentElement?.closest(clickable)) {
-    if (!header || el.querySelector(textBlocks)) return false;
+    if ((!header || el.querySelector(textBlocks)) && !wrapsPost(article,el)) return false;
   }
   return true;
 }
@@ -95,7 +112,7 @@ function visibleHeader(article,header,cache) {
     if (el.closest('time,'+textBlocks+','+excluded) || el.closest(primary)!==article) break;
     const wrapper=el.closest(clickable);
     if (wrapper && wrapper!==article && article.contains(wrapper) && wrapper.querySelector(textBlocks)) {
-      if (!clean(wrapper.textContent) || !clean(article.textContent).startsWith(clean(wrapper.textContent))) break;
+      if (!wrapsPost(article,wrapper)) break;
     }
     prefix+=node.textContent;
     const h=clean(prefix).match(/@(\w{1,15})(?=$|[\s·•])/);
@@ -103,6 +120,13 @@ function visibleHeader(article,header,cache) {
       return {handle:h[1],el};
     }
   }
+}
+function authorClues(article) {
+  if (article.closest(excluded) || (article.parentElement?.closest(primary) && article.closest(clickable))) return '引用或嵌套';
+  const head=article.querySelector(headers);
+  return [head && '作者栏',article.querySelector('time') && '时间',article.querySelector('a[href*="/status/"]') && '帖链',
+    /@\w/.test(article.textContent) && '@', article.querySelector(textBlocks) && '正文',
+    head && !belongsTo(article,head,true) && '作者栏被排除'].filter(Boolean).join(' / ') || '无作者线索';
 }
 function getAuthor(article,cache) {
   if (article.parentElement?.closest(primary) && article.closest(clickable)) return null;
@@ -136,4 +160,4 @@ function postInfo(article,author) {
   return {id,tweetId,fingerprint,body,handle,stamp};
 }
 
-export { cards, isCard, ownTextNode, getAuthor, postInfo };
+export { cards, isCard, ownTextNode, getAuthor, postInfo, authorClues };

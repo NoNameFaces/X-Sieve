@@ -1,3 +1,4 @@
+import { openDebug } from "./debug.js";
 import { $ } from "../core/util.js";
 import { bind, note } from "./base.js";
 import { cards, isCard } from "../timeline/dom.js";
@@ -25,6 +26,7 @@ function resourcesMarkup() {
   const line = (id,label) => '<div class="xtf-row"><span>'+label+'</span><b id="xtf-m-'+id+'">0</b></div>';
   return `
     <div class="xtf-row xtf-route"><span id="xtf-m-mode"></span><small>本标签页</small></div>
+    <div class="xtf-actions"><button type="button" id="xtf-debug-open">打开调试日志</button></div>
     <div class="xtf-tiles">
       ${tile('posts','扫描帖子')}${tile('viaApi','仅用响应')}${tile('requests','作者主页请求')}
     </div>
@@ -96,6 +98,7 @@ function createResources(app) {
       : (n('rows') ? '正在监听 '+app.hooks().join('、')+'。' : '暂未读到账号资料，仍按网页过滤。可尝试向下滚动。'));
   }
   function bindResources() {
+    bind($('debug-open'),'click','调试日志',()=>openDebug(app));
     bind($('structure'),'click','检查页面结构',()=>set('structure',structureReport()));
     bind($('resources'),'toggle','资源统计',renderResources);
     bind($('reset-metrics'),'click','重置统计',() => {

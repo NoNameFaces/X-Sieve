@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Timeline Filter - BlueV Edition
 // @namespace    local.x.timeline.filter
-// @version      2.4.2
+// @version      2.4.3
 // @homepageURL  https://github.com/NoNameFaces/X-Sieve
 // @supportURL   https://github.com/NoNameFaces/X-Sieve/issues
 // @updateURL    https://raw.githubusercontent.com/NoNameFaces/X-Sieve/main/x-timeline-filter.meta.js
@@ -426,6 +426,8 @@ function createRankings(app, { request = gmRequest, pause = delay, random = Math
         state[spec.result] = '失败 · '+reason+'，保留旧名单';
       }
       const ok = save('boards');
+      app.debug?.event('榜单',spec.name+' · '+(ok===false ? '保存失败' :
+        count ? '已收 '+count+' · 新增 '+added : '更新失败，保留旧名单'));
       token = state.boardToken;
       return ok !== false;
     }
@@ -1711,29 +1713,33 @@ function createLogs(legacy) {
   async function flush() {
     const batch = pending;
     pending = [];
-    let latest;
+    let latest, failed = false;
     try {
       await locked(() => {
         latest = read();
         let changed = false;
-        for (const {entry,stamp} of batch) {
-          if (mergeLog(latest,entry,stamp)) changed = true;
+        for (const item of batch) {
+          const updated = mergeLog(latest,item.entry,item.stamp);
+          if (updated) changed = true;
+          if (item.report) item.status = !updated ? '重复' : latest[0]===item.entry ? '新增' : '合并';
         }
         if (changed) GM_setValue(logKey,latest);
         rows = latest;
       });
     } catch (e) {
+      failed = true;
       for (const {entry,stamp} of batch) mergeLog(rows,entry,stamp);
       warn('保存屏蔽日志失败，本页仍继续过滤',e);
     }
+    for (const item of batch) item.report?.(failed ? '保存失败' : item.status);
     renderLogs(rows);
   }
-  function add(author,reasons,article,info) {
+  function add(author,reasons,article,info,report) {
     const {tweetId,body,fingerprint,stamp} = info;
     const entry = {time:Date.now(),tweetId,fingerprint,username:author.handle,displayName:author.displayName||'',
       reasons:[...new Set(reasons)],snippet:(body||article.innerText||'').replace(/\s+/g,' ').trim().slice(0,240)};
     if (!pending.length) queueMicrotask(flush);
-    pending.push({entry,stamp});
+    pending.push({entry,stamp,report});
   }
   async function clear() {
     await locked(() => {
@@ -2074,8 +2080,11 @@ function route(url,origin) {
   return kind === 'home' ? 'read' : kind;
 }
 
-function observeResponses(page, { metrics, begin, accept, keyById }) {
-  const skipped = () => metrics.count('apiSkipped');
+function observeResponses(page, { metrics, begin, accept, keyById, diagnose }) {
+  const skipped = () => {
+    metrics.count('apiSkipped');
+    diagnose?.('跳过响应，正文不可读、过大或解析失败');
+  };
   const read = (value, ticket) => {
     const start = performance.now();
     try {
@@ -2103,6 +2112,7 @@ function observeResponses(page, { metrics, begin, accept, keyById }) {
     return ticket;
   }
   return observeJSON(page,{ beginRead, consume:read, skipped,
+    failed:(_,status)=>diagnose?.('请求失败 · HTTP '+Number(status)),
     matches:(url,ticket)=>route(url,location.origin)===ticket.action });
 }
 
@@ -2372,22 +2382,28 @@ function createQueue(app) {
     for (const job of profileQueue.splice(0)) discard(job);
   }
 
+  function queueStatus(key,now=Date.now()) {
+    if (profileInFlight.has(key)) return '已排队或查询中';
+    if (now < state.profilePauseUntil) return '主页冷却中';
+    if (now < state.profileFailCache[key]) return '上次查询失败或资料不全，暂缓重试';
+    const { policy, pause } = getBudget(now);
+    if (policy.pauseProfiles) return '主页查询已暂停';
+    if (pause > now) return '主页冷却中';
+    if (profileQueue.length >= policy.queueDepth) return '队列已满';
+  }
   function enqueue(key,article) {
     const existing = profileInFlight.get(key);
-    if (existing) {
-      existing.posts.add(article);
-      return;
-    }
+    if (existing) existing.posts.add(article);
     const now = Date.now();
-    if (now < state.profilePauseUntil || now < state.profileFailCache[key]) return;
-    const { policy, pause } = getBudget(now);
-    if (policy.pauseProfiles || pause > now || profileQueue.length >= policy.queueDepth) return;
+    const status = queueStatus(key,now);
+    if (status) return status;
     // Allow for a fetch clone still being decoded when the DOM first appears.
     const ready = now + (state.settings.reuseTimeline && app.hooks().length ? 150 : 0);
     const job = { key, ready, posts:new Set([article]) };
     profileInFlight.set(key,job);
     profileQueue.push(job);
     if (!queueTimer && !profileWorker) pump();
+    return '已排队或查询中';
   }
 
   function relevant(job) {
@@ -2447,6 +2463,7 @@ function createQueue(app) {
         // A successful HTTP status can still be a login shell or partial profile.
         state.profileFailCache[job.key] = Date.now() + 6*3600000;
         metrics.count('partial');
+        app.debug?.event('主页','返回资料不全');
       } else delete state.profileFailCache[job.key];
       save('profiles');
     } catch (e) {
@@ -2454,6 +2471,7 @@ function createQueue(app) {
       metrics.count('failed');
       if (cache.valid(stamp)) state.profileFailCache[job.key] = Date.now()+6*3600000;
       if (e.status === 429 || /HTTP 429/.test(e.message)) {
+        app.debug?.event('主页','HTTP 429，暂停主页查询');
         metrics.count('limited');
         const cooldown = Math.max(state.settings.cooldownMinutes*60000,(Number(e.retryAfter)||0)*1000);
         state.profilePauseUntil = Date.now()+cooldown;
@@ -2462,7 +2480,10 @@ function createQueue(app) {
           await locked(()=>{const b=getBudget();b.pause=Math.max(b.pause,state.profilePauseUntil);writeBudget(b)});
         } catch (err) { warn('记录冷却',err); }
         warn('主页查询','HTTP 429，已暂停主页查询至 '+new Date(state.profilePauseUntil).toLocaleTimeString());
-      } else warn('主页查询',e);
+      } else {
+        app.debug?.event('主页','查询失败');
+        warn('主页查询',e);
+      }
       save('profiles');
     } finally {
       if (job) {
@@ -2474,7 +2495,7 @@ function createQueue(app) {
       showBudget();
     }
   }
-  return { showBudget, commitLimits, getBudget, enqueue, pump, dropWaiting, profileQueue, prune, profileInFlight };
+  return { showBudget, commitLimits, getBudget, enqueue, queueStatus, pump, dropWaiting, profileQueue, prune, profileInFlight };
 }
 
 return { createQueue };
@@ -2552,18 +2573,21 @@ function createEngine(state, lists) {
     }
   }
 
-  function decide(post, data, now = Date.now(), plan) {
+  function decide(post, data, now = Date.now(), plan, trace) {
     const opts = state.settings;
     const reasons = [];
     const skip = exemption(post.key, lists, data.following, opts.liveFollowing);
     if (!opts.enabled || skip) return { reasons, skip };
     if (plan) reasons.push(...plan.list);
     else checkLists(opts, state.accounts[post.key], reasons);
+    if (trace) trace.list = reasons.length;
     if (plan?.name.length && (plan.nameText === post.name || !post.name.trim().split('@')[0])) {
       reasons.push(...plan.name);
     } else checkField(index, 'name', post.name, reasons);
+    if (trace) trace.name = reasons.length - trace.list;
     if (plan?.body.length && (!post.body || plan.bodyText === post.body)) reasons.push(...plan.body);
     else checkField(index, 'post', post.body, reasons);
+    if (trace) trace.body = reasons.length - trace.list - trace.name;
     if (reasons.length) return { reasons };
 
     const blue = data.blueVerified ?? post.blue;
@@ -2572,6 +2596,7 @@ function createEngine(state, lists) {
     const inScope = rate ? withinScope(opts.rateScope, blue, post.han) : (!opts.blueOnlyProfiles || blue);
     const bio = inScope && index.bio.size;
     const volume = inScope && rate;
+    if (trace) Object.assign(trace,{inScope,volume});
     if (!bio && !volume && !opts.registrationEnabled) return { reasons };
 
     const required = [];
@@ -2579,11 +2604,17 @@ function createEngine(state, lists) {
       required.push('bio');
       checkField(index, 'bio', data.bio, reasons);
     }
+    if (trace) trace.bio = reasons.length;
     if (volume || opts.registrationEnabled) required.push('createdAt');
     if (opts.registrationEnabled) checkRegistration(opts, data.createdAt, reasons, now);
+    if (trace) trace.registration = reasons.length - trace.bio;
     if (volume) {
       required.push('statusesCount');
       checkRate(opts, data, reasons, now);
+    }
+    if (trace) {
+      trace.rate = reasons.length - trace.bio - trace.registration;
+      trace.required = required;
     }
     const missing = required.filter(k => data[k] == null);
     const needsRequest = !reasons.length && missing.length > 0;
@@ -2614,12 +2645,29 @@ const excluded = '[data-testid="quoteTweet"],blockquote,[data-testid="card.wrapp
 const clickable = '[role="link"]:not(a)';
 const badge = '[data-testid="icon-verified"],[aria-label*="Verified account" i],svg[aria-label="Verified" i],[aria-label="已认证账号"],[aria-label="已认证帐户"],[aria-label="已認證帳戶"]';
 const clean = s => (s||'').replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g,'').trim();
+// A clickable container can be the entire post. Require a complete outer
+// author line and its own actions. A nested quote or a clickable preview
+// without these signals is never sufficient, even with a cached author.
+function wrapsPost(article,el) {
+  if (!article.matches(primary)) return false;
+  for (let part=el; part!==article; part=part.parentElement) {
+    if (part.parentElement.childElementCount!==1) return false;
+  }
+  const own = n => n.closest(primary)===article && !n.closest(excluded) && n.closest(clickable)===el;
+  const action = el.querySelector('[data-testid="reply"],[data-testid="retweet"],[data-testid="like"],[data-testid="unlike"]');
+  const head = el.querySelector(headers);
+  if (!action || !head || !own(action) || !own(head)) return false;
+  const name=profileHandle(head);
+  const link=head.querySelector('a[href*="/status/"] time')?.closest('a');
+  return !!name && !!link && own(link) &&
+    localPath(link).match(/^\/(\w{1,15})\/status\/\d{1,24}\/?$/)?.[1].toLowerCase()===name.toLowerCase();
+}
 function belongsTo(article,node,header=false) {
   if (node.closest(primary) !== (article.matches(primary) ? article : null) || node.closest(excluded)) return false;
   // Individual handles/timestamps can themselves be clickable divs. An
   // embedded card with its own content must never supply an outer author.
   for (let el=node.closest(clickable); el && el!==article && article.contains(el); el=el.parentElement?.closest(clickable)) {
-    if (!header || el.querySelector(textBlocks)) return false;
+    if ((!header || el.querySelector(textBlocks)) && !wrapsPost(article,el)) return false;
   }
   return true;
 }
@@ -2698,7 +2746,7 @@ function visibleHeader(article,header,cache) {
     if (el.closest('time,'+textBlocks+','+excluded) || el.closest(primary)!==article) break;
     const wrapper=el.closest(clickable);
     if (wrapper && wrapper!==article && article.contains(wrapper) && wrapper.querySelector(textBlocks)) {
-      if (!clean(wrapper.textContent) || !clean(article.textContent).startsWith(clean(wrapper.textContent))) break;
+      if (!wrapsPost(article,wrapper)) break;
     }
     prefix+=node.textContent;
     const h=clean(prefix).match(/@(\w{1,15})(?=$|[\s·•])/);
@@ -2706,6 +2754,13 @@ function visibleHeader(article,header,cache) {
       return {handle:h[1],el};
     }
   }
+}
+function authorClues(article) {
+  if (article.closest(excluded) || (article.parentElement?.closest(primary) && article.closest(clickable))) return '引用或嵌套';
+  const head=article.querySelector(headers);
+  return [head && '作者栏',article.querySelector('time') && '时间',article.querySelector('a[href*="/status/"]') && '帖链',
+    /@\w/.test(article.textContent) && '@', article.querySelector(textBlocks) && '正文',
+    head && !belongsTo(article,head,true) && '作者栏被排除'].filter(Boolean).join(' / ') || '无作者线索';
 }
 function getAuthor(article,cache) {
   if (article.parentElement?.closest(primary) && article.closest(clickable)) return null;
@@ -2739,7 +2794,7 @@ function postInfo(article,author) {
   return {id,tweetId,fingerprint,body,handle,stamp};
 }
 
-return { cards, isCard, ownTextNode, getAuthor, postInfo };
+return { cards, isCard, ownTextNode, getAuthor, postInfo, authorClues };
 })();
 
 // src/timeline/controller.js
@@ -2834,20 +2889,48 @@ function createTimeline(app) {
 
   function prepare(posts,seq) {
     if (!state.settings.enabled || !state.settings.reuseTimeline) return;
+    let hits = 0;
     for (const post of posts) {
       const learned = cache.rememberTweet(post,seq);
       const planned = immediate() && post.body !== undefined && early.prepare(post,seq,decide);
+      if (app.debug && planned && early.lookup({tweetId:post.id,handle:post.key})) hits++;
       if (learned || planned) changed(post.key);
     }
+    return hits;
   }
 
-  function decision(article,author,info) {
+  function decision(article,author,info,trace) {
     const post = {
       key: info.handle, name: author.displayName+' @'+author.handle,
       blue: author.blue, body: info.body, han: /\p{Script=Han}/u.test(info.body)
     };
     const plan = immediate() && state.settings.reuseTimeline ? early.lookup(info) : undefined;
-    return decide(post,cache.get(post.key),Date.now(),plan);
+    const data = cache.get(post.key), now = Date.now();
+    if (trace) Object.assign(trace,{data,now,plan:!!plan,blue:author.blue,hasBody:!!info.body});
+    return decide(post,data,now,plan,trace);
+  }
+
+  // Opening diagnostics is read-only. Use the live engine but never schedule
+  // a lookup, mutate the post, refresh its scan timer or write a filter log.
+  function inspect(debug) {
+    if (!state.settings.enabled) return;
+    for (const article of document.querySelectorAll(cards)) {
+      try {
+        if (!isCard(article)) continue;
+        const author=getAuthor(article,cache);
+        if (!author?.handle) { debug.unknown(article,true); continue; }
+        const info=postInfo(article,author);
+        const record=articles.get(article);
+        if ((record?.id===info.id && record.open) || revealed.has(info.id)) {
+          debug.opened(article,record,true);
+          continue;
+        }
+        const trace={};
+        const result=decision(article,author,info,trace);
+        const queue=result.needsRequest ? app.queue.queueStatus(info.handle) : '';
+        debug.decision(article,record,trace,result,queue,true);
+      } catch { debug.event('异常','读取卡片快照失败'); }
+    }
   }
 
   // Revalidate inside the rate-limit lock. The virtualized element may now
@@ -2883,7 +2966,10 @@ function createTimeline(app) {
   }
 
   function evaluateArticle(article,force = false,localOnly = false,sample) {
-    try { return checkArticle(article,force,localOnly,sample); } catch (e) { warn('过滤推文',e); }
+    try { return checkArticle(article,force,localOnly,sample); } catch (e) {
+      app.debug?.event('异常','卡片判定失败');
+      warn('过滤推文',e);
+    }
   }
   function checkArticle(article,force,localOnly,sample) {
     if (article.nodeType !== 1 || !article.isConnected) return;
@@ -2892,7 +2978,7 @@ function createTimeline(app) {
     if (!isCard(article)) {restore(article,record); return}
     if (sample) sample.total++;
     const author=getAuthor(article,cache);
-    if (!author?.handle) {restore(article,record); return}
+    if (!author?.handle) {restore(article,record); app.debug?.unknown(article); return}
     const info=postInfo(article,author);
     if (sample) sample.recognized++;
     // A partially rendered tweet may receive its permalink after the user opens it.
@@ -2913,6 +2999,7 @@ function createTimeline(app) {
     metrics.once('authors',info.handle);
     if (record.open || revealed.has(info.id)) {
       if (record.hidden) restore(article,record);
+      app.debug?.opened(article,record);
       return;
     }
     const broken = record.hidden && (article.style.display !== 'none' ||
@@ -2920,7 +3007,8 @@ function createTimeline(app) {
        (!record.placeholder?.isConnected || record.placeholder.nextElementSibling!==article)));
     if (!force && !broken && Date.now()-record.checked < 5000) return;
     record.checked = Date.now();
-    const result = decision(article,author,info);
+    const trace = app.debug ? {} : undefined;
+    const result = decision(article,author,info,trace);
     if (result.skip === 'live') metrics.once('live',record.metricId);
     if (result.source) {
       const first = metrics.once('eligible',record.metricId);
@@ -2932,6 +3020,7 @@ function createTimeline(app) {
 
     const reasons = [...new Set(result.reasons)];
     const label = reasons.join('、');
+    if (!result.needsRequest) app.debug?.decision(article,record,trace,result);
     if (record.hidden && (broken || !reasons.length || record.label !== label)) restore(article,record);
     if (reasons.length) {
       if (!record.hidden) {
@@ -2940,16 +3029,21 @@ function createTimeline(app) {
         if (!record.hidden) return;
         if (localOnly) metrics.once('early',record.metricId);
         if (metrics.once('filtered',record.metricId)) status.lastHit = Date.now();
-        try { app.store.logs.add(author,reasons,article,info); }
-        catch (e) { warn('记录屏蔽日志',e); }
+        const report=app.debug?.logReporter(article);
+        try { app.store.logs.add(author,reasons,article,info,report); }
+        catch (e) { report?.('保存失败'); warn('记录屏蔽日志',e); }
       } else {
         metrics.once('filtered',record.metricId);
       }
     } else if (result.needsRequest) {
       // A partly constructed card must never create extra profile traffic.
       // Re-check it after the normal batching interval before starting any I/O.
-      if (localOnly) return true;
-      app.queue.enqueue(info.handle,article);
+      if (localOnly) {
+        app.debug?.decision(article,record,trace,result,'等待复查');
+        return true;
+      }
+      const queue=app.queue.enqueue(info.handle,article);
+      app.debug?.decision(article,record,trace,result,queue);
     }
   }
   function reprocessTimeline() {
@@ -2985,7 +3079,7 @@ function createTimeline(app) {
       const dirtyArticles = new Set();
       for (const m of mutations) {
         const target = m.target && (m.target.nodeType === 1 ? m.target : m.target.parentElement);
-        if (target?.closest?.('#xtf-panel')) continue;
+        if (target?.closest?.('#xtf-panel,#xtf-debug')) continue;
         const ownerArticle = target?.closest?.(cards);
         if (ownerArticle) {
           const record=articles.get(ownerArticle);
@@ -3026,7 +3120,7 @@ function createTimeline(app) {
     });
     observer.observe(document, { childList: true, subtree: true, characterData: true, attributes:true, attributeFilter:["href","data-testid","role"] });
   }
-  return { scan, watch, status, prepare, changed, stillNeeds, reprocessTimeline, revealLoaded, restoreRules };
+  return { scan, watch, status, prepare, changed, stillNeeds, reprocessTimeline, revealLoaded, restoreRules, inspect };
 }
 
 return { createTimeline };
@@ -3049,7 +3143,7 @@ function exportConfig(dock, state, snapshot) {
   const settings=Object.fromEntries(configKeys.map(k=>[k,state.settings[k]]));
   const day=new Date().toISOString().slice(0,10);
   download('x-timeline-filter-config-'+day+'.json',{
-    type:configType,format:4,version:'2.4.2',exportedAt:new Date().toISOString(),
+    type:configType,format:4,version:'2.4.3',exportedAt:new Date().toISOString(),
     settings,dock,cryptoTargets:state.cryptoTargets,followBaitTargets:state.followBaitTargets,
     cryptoTerms:state.cryptoTerms,followBaitTerms:state.followBaitTerms,
     groups:state.groups,whitelist:state.whitelist,following:snapshot,accounts:state.accounts,
@@ -3412,8 +3506,204 @@ function wireDock(button,panel,state){
 return { dockKey, wireDock };
 })();
 
+// src/ui/debug.js
+const _m39 = (() => {
+const { $, download } = _m3;
+const { scopeNames } = _m34;
+const { cards, isCard, authorClues } = _m32;
+const { dailyRate } = _m31;
+const { bind } = _m9;
+
+const exemptions = { manual:'手填白名单', self:'本人', live:'实时已关注', snapshot:'关注快照' };
+const fields = { bio:'简介', createdAt:'注册时间', statusesCount:'总帖数' };
+const categories = { name:'名称', body:'正文', bio:'简介', registration:'注册时间' };
+const listLabels = new Map([['手动导入名单','手动名单'],['xbluev 累计名单','xbluev 名单'],['X榜单昨日评论累计名单','X榜单评论榜']]);
+const threshold = opts => Number(opts.blueVRateLimit);
+
+// Emit only fixed labels and numbers. In particular, reasons can contain
+// custom terms, group names and registration dates. Never copy them here.
+function explain(opts,trace,result,queue) {
+  if (result.skip) return ['放行',exemptions[result.skip]];
+  const { data, now } = trace;
+  const parts = [];
+  const kind = result.reasons.length ? '命中' : result.needsRequest ? '待补' : '放行';
+  for (let i=0; i<trace.list; i++) parts.push(listLabels.get(result.reasons[i]) || '账号名单');
+  for (const [k,label] of Object.entries(categories)) if (trace[k]) parts.push(label);
+  if (trace.plan) parts.push('有预判');
+  if (trace.inScope!==undefined) {
+    if (trace.volume) {
+      const avg=dailyRate(data,now);
+      if (avg!=null) {
+        const limit=threshold(opts);
+        parts.push(trace.rate && +avg.toFixed(2)<=limit ? '日均略高于 '+limit :
+          '日均 '+avg.toFixed(2)+(trace.rate?' > ':' ≤ ')+limit);
+      } else if (!result.missing?.length) parts.push('日均不可计算');
+    } else if (!trace.inScope) {
+      parts.push(data.blueVerified===false ? 'API 非蓝V' :
+        !(data.blueVerified ?? trace.blue) ? '未识别为蓝V' : '未识别到中文正文');
+    }
+    if (result.needsRequest) parts.push('缺'+result.missing.map(k=>fields[k]).join('、'),queue);
+    if (!parts.length) parts.push('规则未命中');
+    const sources = new Set(trace.required?.map(k=>data.sources[k]));
+    if (sources.has('api')) parts.push(sources.has('profile')?'API + 主页缓存':'API 资料');
+    else if (sources.has('profile')) parts.push('主页缓存');
+  }
+  if (!trace.hasBody && !trace.plan && !trace.list) parts.push('未读到正文');
+  return [kind,parts.filter(Boolean).join(' · ')];
+}
+
+function openDebug(app) {
+  if (app.debug) { app.debug.close(); return; }
+  const box=document.createElement('aside');
+  box.id='xtf-debug';
+  box.setAttribute('aria-label','X-Sieve 调试日志');
+  box.innerHTML=`
+    <div class="xtf-debug-head"><strong>X-Sieve · 调试日志</strong>
+      <button id="xtf-debug-pause" type="button">暂停显示</button>
+      <button id="xtf-debug-close" type="button" aria-label="关闭调试日志">×</button></div>
+    <div id="xtf-debug-mode"></div>
+    <b id="xtf-debug-count"></b>
+    <div id="xtf-debug-info"></div>
+    <div id="xtf-debug-writes"></div>
+    <div id="xtf-debug-events"></div>
+    <div class="xtf-debug-foot"><span>仅本页 · 最近 200 条</span>
+      <button id="xtf-debug-clear" type="button">清空</button>
+      <button id="xtf-debug-export" type="button">导出脱敏 JSON</button></div>`;
+  document.body.append(box);
+  $('debug-open').textContent='关闭调试日志';
+  let events=[], latest, paused=false, timer=0, serial=0, generation=0;
+  const writes={'新增':0,'合并':0,'重复':0,'保存失败':0};
+  // Weak keys follow virtualized DOM nodes. The exported number is local to
+  // this debug session and does not include a handle, URL, post ID or text.
+  const states=new WeakMap(), numbers=new WeakMap();
+  function event(kind,detail,number=0,snapshot=false) {
+    events.push({time:Date.now(),kind,detail,number,snapshot});
+    if (events.length>200) events.shift();
+    if (!timer && !paused) timer=setTimeout(render,180);
+  }
+  function card(article,record,snapshot,kind,detail) {
+    const old=states.get(article);
+    let number=record && numbers.get(record);
+    if (!number) {
+      number=old && (!record || old.kind==='未识别') ? old.number : ++serial;
+      if (record) numbers.set(record,number);
+    }
+    if (old?.number===number && old.kind===kind &&
+      (old.detail===detail || (kind==='待补' && detail.includes('等待复查')))) return;
+    states.set(article,{number,kind,detail});
+    event(kind,detail,number,snapshot);
+  }
+  function summary() {
+    const opts=app.store.state.settings, totals=app.metrics.totals;
+    const counts={total:0,recognized:0,hit:0,pass:0,waiting:0};
+    if (opts.enabled) {
+      for (const el of document.querySelectorAll(cards)) {
+        if (!isCard(el)) continue;
+        counts.total++;
+        const kind=states.get(el)?.kind;
+        if (!kind || kind==='未识别') continue;
+        counts.recognized++;
+        if (kind==='命中') counts.hit++;
+        if (kind==='放行') counts.pass++;
+        if (kind==='待补') counts.waiting++;
+      }
+    }
+    const mode=!opts.enabled?'过滤已关闭':(opts.blueVRateEnabled?
+      scopeNames[opts.rateScope]+' · 日均 > '+threshold(opts):'发帖量规则已关闭')+
+      ' · '+(opts.collapseInsteadOfRemove?'折叠':'隐藏');
+    const api=!opts.reuseTimeline?'API 复用已关':!app.hooks().length?'API 未接入':
+      '响应 '+(totals.responses||0)+' · 资料 '+(totals.rows||0)+' · 跳过 '+(totals.apiSkipped||0);
+    return {mode,api,counts,writes,loginRecognized:!!app.following.actor,
+      queued:app.queue.profileQueue.length,requests:totals.requests||0};
+  }
+  function render() {
+    clearTimeout(timer);
+    timer=0;
+    if (paused || !box.isConnected) return;
+    const {mode,api,counts:c,queued,requests}=summary();
+    const show=(key,value)=>{
+      const el=$('debug-'+key);
+      if (el.textContent!==value) el.textContent=value;
+    };
+    show('mode',mode);
+    show('count',!c.total?'当前没有可扫描的帖子':
+      '当前作者 '+c.recognized+'/'+c.total+'　命中 '+c.hit+'　放行 '+c.pass+'　待补 '+c.waiting);
+    show('info',api+' · 主页 '+requests+' · 排队 '+queued);
+    show('writes','调试期间 · 日志新增 '+writes.新增+' · 合并 '+writes.合并+' · 重复 '+writes.重复+' · 失败 '+writes.保存失败);
+    const host=$('debug-events');
+    if (!events.length) { show('events','等待新卡片或判定变化…'); return; }
+    if (latest===events.at(-1)) return;
+    const rows=events.slice(-6).reverse().map(item=>{
+      const row=document.createElement('div');
+      const time=document.createElement('time'), tag=document.createElement('b'), text=document.createElement('span');
+      time.textContent=new Date(item.time).toTimeString().slice(0,8);
+      tag.textContent=item.kind;
+      tag.dataset.kind=item.kind;
+      text.textContent=(item.snapshot?'快照 ':'')+(item.number?'#'+item.number+' ':'')+item.detail;
+      row.append(time,tag,text);
+      return row;
+    });
+    host.replaceChildren(...rows);
+    latest=events.at(-1);
+  }
+  function close() {
+    app.debug=null;
+    clearTimeout(timer);
+    clearInterval(tick);
+    events=[]; latest=null;
+    box.remove();
+    $('debug-open').textContent='打开调试日志';
+  }
+  // A diagnostic failure must never suppress normal filtering or storage.
+  function safe(fn) {
+    return (...args)=>{
+      try { return fn(...args); }
+      catch { event('异常','调试信息不可用'); }
+    };
+  }
+  const debug={
+    event, close,
+    unknown:safe((el,snap)=>card(el,null,snap,'未识别',authorClues(el))),
+    opened:safe((el,rec,snap)=>card(el,rec,snap,'放行','已手动展开')),
+    decision:safe((el,rec,trace,result,queue,snap)=>
+      card(el,rec,snap,...explain(app.store.state.settings,trace,result,queue))),
+    logReporter(el) {
+      const number=states.get(el)?.number, start=generation;
+      return status=>{
+        if (app.debug!==debug || start!==generation) return;
+        writes[status]++;
+        event('日志',status,number);
+      };
+    }
+  };
+  app.debug=debug;
+  const tick=setInterval(render,1500);
+  bind($('debug-pause'),'click','暂停调试显示',()=>{
+    paused=!paused;
+    $('debug-pause').textContent=paused?'继续显示':'暂停显示';
+    render();
+  });
+  bind($('debug-close'),'click','关闭调试',close);
+  bind($('debug-clear'),'click','清空调试',()=>{
+    generation++;
+    for (const k of Object.keys(writes)) writes[k]=0;
+    events=[]; latest=null;
+    $('debug-events').textContent='已清空调试记录';
+    render();
+  });
+  bind($('debug-export'),'click','导出调试',()=>download('x-sieve-debug.json',{
+    version:typeof GM_info==='object' ? GM_info?.script?.version : undefined,...summary(),events
+  }));
+  app.timeline.inspect(debug);
+  render();
+}
+
+return { openDebug };
+})();
+
 // src/ui/resources.js
 const _m38 = (() => {
+const { openDebug } = _m39;
 const { $ } = _m3;
 const { bind, note } = _m9;
 const { cards, isCard } = _m32;
@@ -3441,6 +3731,7 @@ function resourcesMarkup() {
   const line = (id,label) => '<div class="xtf-row"><span>'+label+'</span><b id="xtf-m-'+id+'">0</b></div>';
   return `
     <div class="xtf-row xtf-route"><span id="xtf-m-mode"></span><small>本标签页</small></div>
+    <div class="xtf-actions"><button type="button" id="xtf-debug-open">打开调试日志</button></div>
     <div class="xtf-tiles">
       ${tile('posts','扫描帖子')}${tile('viaApi','仅用响应')}${tile('requests','作者主页请求')}
     </div>
@@ -3512,6 +3803,7 @@ function createResources(app) {
       : (n('rows') ? '正在监听 '+app.hooks().join('、')+'。' : '暂未读到账号资料，仍按网页过滤。可尝试向下滚动。'));
   }
   function bindResources() {
+    bind($('debug-open'),'click','调试日志',()=>openDebug(app));
     bind($('structure'),'click','检查页面结构',()=>set('structure',structureReport()));
     bind($('resources'),'toggle','资源统计',renderResources);
     bind($('reset-metrics'),'click','重置统计',() => {
@@ -3528,7 +3820,7 @@ return { resourcesMarkup, createResources };
 })();
 
 // src/ui/rate-check.js
-const _m39 = (() => {
+const _m40 = (() => {
 const { $, accountKey } = _m3;
 const { bind } = _m9;
 const { cards, isCard, getAuthor, postInfo } = _m32;
@@ -3588,7 +3880,7 @@ return { bindRateCheck };
 })();
 
 // src/ui/registration.js
-const _m40 = (() => {
+const _m41 = (() => {
 const { $ } = _m3;
 const { note } = _m9;
 const { registrationModes, validRegistration } = _m19;
@@ -3684,9 +3976,9 @@ const { dockKey, wireDock } = _m37;
 const { currentUser } = _m10;
 const { followKey, pendingKey } = _m15;
 const { createResources, resourcesMarkup } = _m38;
-const { bindRateCheck } = _m39;
+const { bindRateCheck } = _m40;
 const { registrationLabel } = _m19;
-const { registrationMarkup, syncRegistration, fillRegistration, readRegistration } = _m40;
+const { registrationMarkup, syncRegistration, fillRegistration, readRegistration } = _m41;
 const { boards, schedule } = _m8;
 
 function createUI(app) {
@@ -4069,7 +4361,7 @@ return { createUI };
 })();
 
 // src/ui/panel.css
-const _m41 = (() => {
+const _m42 = (() => {
 const css = `
 #xtf-panel,#xtf-logo-button{position:fixed;z-index:99999;color:#e7e9ea;background:#000;
   border:1px solid #2f3336;border-radius:20px;box-shadow:0 8px 38px #0008,0 0 14px #ffffff14;
@@ -4244,6 +4536,34 @@ html[data-xtf-theme=light] #xtf-alert{background:#fff1f2!important;color:#95172c
 html[data-xtf-theme=light] #xtf-panel .xtf-tiles{background:#e6f4ff}
 html[data-xtf-theme=light] #xtf-panel .xtf-route{color:#006ba5}
 @media(max-width:380px){#xtf-panel #xtf-resources-stat{font-size:11px}}
+
+/* Optional, tab-local diagnostics. The dock can be closed independently. */
+#xtf-debug{--line:#30363d;--muted:#a8b6c2;--accent:#62c2ff;--hit:#ff987f;--wait:#e7be69;
+  position:fixed;right:12px;top:12px;z-index:100001;box-sizing:border-box;
+  width:min(384px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:auto;overscroll-behavior:contain;
+  font:13px/1.5 TwitterChirp,"Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;text-align:left;color:#ecf2f8;background:#101419;
+  border:1px solid var(--line);border-radius:16px;box-shadow:0 10px 34px #0003;padding:12px 14px}
+html[data-xtf-theme=light] #xtf-debug{--line:#dce4eb;--muted:#536676;--accent:#006aaf;--hit:#b43c1e;--wait:#925900;
+  color:#0f1419;background:white}
+#xtf-debug :is(.xtf-debug-head,.xtf-debug-foot){display:flex;gap:8px;align-items:center}
+#xtf-debug strong{font-size:15px;margin-right:auto}
+#xtf-debug button{background:transparent;border:0;cursor:pointer;color:var(--accent);font:inherit;
+  padding:4px 6px;border-radius:8px;font-weight:600;white-space:nowrap}
+#xtf-debug button:hover{background:#1d9bf021}
+#xtf-debug #xtf-debug-close{font:22px/1 system-ui;color:inherit}
+#xtf-debug #xtf-debug-mode{color:var(--accent);padding:5px 0 3px}
+#xtf-debug #xtf-debug-info,#xtf-debug #xtf-debug-writes,#xtf-debug .xtf-debug-foot,#xtf-debug time{color:var(--muted);font-size:12px}
+#xtf-debug #xtf-debug-info{margin-top:3px}
+#xtf-debug #xtf-debug-events{margin:9px 0 6px;padding:3px 0;font-size:12px;
+  border-block:1px solid var(--line);overflow-wrap:anywhere}
+#xtf-debug #xtf-debug-events>div{display:grid;grid-template-columns:52px 40px 1fr;gap:5px;align-items:baseline;padding:4px 0}
+#xtf-debug #xtf-debug-events b{color:var(--muted)}
+#xtf-debug #xtf-debug-events b:is([data-kind=API],[data-kind=日志]){color:var(--accent)}
+#xtf-debug #xtf-debug-events b:is([data-kind=待补],[data-kind=未识别]){color:var(--wait)}
+#xtf-debug #xtf-debug-events b:is([data-kind=命中],[data-kind=异常]){color:var(--hit)}
+#xtf-debug .xtf-debug-foot span{margin-right:auto}
+body:has(> #xtf-debug) > #xtf-alert{top:auto!important;bottom:16px;overflow-wrap:anywhere}
 `;
 return { css };
 })();
@@ -4263,7 +4583,7 @@ const { createQueue } = _m25;
 const { createTimeline } = _m27;
 const { cards } = _m32;
 const { createUI } = _m33;
-const { css } = _m41;
+const { css } = _m42;
 
 function main(popupReader) {
   readErrors();
@@ -4308,21 +4628,33 @@ function main(popupReader) {
       const page = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
       app.hooks = observeResponses(page,{
         metrics, keyById: cache.keyById,
+        diagnose:message=>app.debug?.event('API',message),
         begin(action) {
           if (!listening) return null;
           if (started) app.following.refreshActor();
-          if (switching) return null;
+          if (switching) {
+            app.debug?.event('API','等待重新确认登录账号');
+            return null;
+          }
           return { ...cache.ticket(), owner: started ? owner : currentUser() || owner, action, early: state.settings.earlyFilter };
         },
         accept(stamp,rows,posts) {
           if (started) app.following.refreshActor();
-          if (!listening || !cache.valid(stamp)) return false;
+          if (!listening || !cache.valid(stamp)) {
+            app.debug?.event('API','忽略已失效的响应');
+            return false;
+          }
           const nowUser = started ? owner : currentUser() || owner;
-          if (stamp.owner && nowUser && stamp.owner !== nowUser) return false;
-          if (posts.length) app.timeline.prepare(posts,stamp.seq);
+          if (stamp.owner && nowUser && stamp.owner !== nowUser) {
+            app.debug?.event('API','账号已切换，忽略旧响应');
+            return false;
+          }
+          const hits = posts.length ? app.timeline.prepare(posts,stamp.seq) : 0;
           for (const row of rows) {
             if (cache.put(row,stamp) && started) app.timeline.changed(row.key);
           }
+          app.debug?.event('API',(stamp.home?'首页':'响应')+' · 资料 '+rows.length+' · 帖子映射 '+posts.length+
+            (stamp.early?' · 本地规则预命中 '+hits:''));
           return true;
         }
       });

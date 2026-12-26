@@ -67,22 +67,28 @@ function createQueue(app) {
     for (const job of profileQueue.splice(0)) discard(job);
   }
 
+  function queueStatus(key,now=Date.now()) {
+    if (profileInFlight.has(key)) return '已排队或查询中';
+    if (now < state.profilePauseUntil) return '主页冷却中';
+    if (now < state.profileFailCache[key]) return '上次查询失败或资料不全，暂缓重试';
+    const { policy, pause } = getBudget(now);
+    if (policy.pauseProfiles) return '主页查询已暂停';
+    if (pause > now) return '主页冷却中';
+    if (profileQueue.length >= policy.queueDepth) return '队列已满';
+  }
   function enqueue(key,article) {
     const existing = profileInFlight.get(key);
-    if (existing) {
-      existing.posts.add(article);
-      return;
-    }
+    if (existing) existing.posts.add(article);
     const now = Date.now();
-    if (now < state.profilePauseUntil || now < state.profileFailCache[key]) return;
-    const { policy, pause } = getBudget(now);
-    if (policy.pauseProfiles || pause > now || profileQueue.length >= policy.queueDepth) return;
+    const status = queueStatus(key,now);
+    if (status) return status;
     // Allow for a fetch clone still being decoded when the DOM first appears.
     const ready = now + (state.settings.reuseTimeline && app.hooks().length ? 150 : 0);
     const job = { key, ready, posts:new Set([article]) };
     profileInFlight.set(key,job);
     profileQueue.push(job);
     if (!queueTimer && !profileWorker) pump();
+    return '已排队或查询中';
   }
 
   function relevant(job) {
@@ -142,6 +148,7 @@ function createQueue(app) {
         // A successful HTTP status can still be a login shell or partial profile.
         state.profileFailCache[job.key] = Date.now() + 6*3600000;
         metrics.count('partial');
+        app.debug?.event('主页','返回资料不全');
       } else delete state.profileFailCache[job.key];
       save('profiles');
     } catch (e) {
@@ -149,6 +156,7 @@ function createQueue(app) {
       metrics.count('failed');
       if (cache.valid(stamp)) state.profileFailCache[job.key] = Date.now()+6*3600000;
       if (e.status === 429 || /HTTP 429/.test(e.message)) {
+        app.debug?.event('主页','HTTP 429，暂停主页查询');
         metrics.count('limited');
         const cooldown = Math.max(state.settings.cooldownMinutes*60000,(Number(e.retryAfter)||0)*1000);
         state.profilePauseUntil = Date.now()+cooldown;
@@ -157,7 +165,10 @@ function createQueue(app) {
           await locked(()=>{const b=getBudget();b.pause=Math.max(b.pause,state.profilePauseUntil);writeBudget(b)});
         } catch (err) { warn('记录冷却',err); }
         warn('主页查询','HTTP 429，已暂停主页查询至 '+new Date(state.profilePauseUntil).toLocaleTimeString());
-      } else warn('主页查询',e);
+      } else {
+        app.debug?.event('主页','查询失败');
+        warn('主页查询',e);
+      }
       save('profiles');
     } finally {
       if (job) {
@@ -169,7 +180,7 @@ function createQueue(app) {
       showBudget();
     }
   }
-  return { showBudget, commitLimits, getBudget, enqueue, pump, dropWaiting, profileQueue, prune, profileInFlight };
+  return { showBudget, commitLimits, getBudget, enqueue, queueStatus, pump, dropWaiting, profileQueue, prune, profileInFlight };
 }
 
 export { createQueue };

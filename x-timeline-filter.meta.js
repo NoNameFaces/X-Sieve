@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Timeline Filter - BlueV Edition
 // @namespace    local.x.timeline.filter
-// @version      2.4.2
+// @version      2.4.3
 // @homepageURL  https://github.com/NoNameFaces/X-Sieve
 // @supportURL   https://github.com/NoNameFaces/X-Sieve/issues
 // @updateURL    https://raw.githubusercontent.com/NoNameFaces/X-Sieve/main/x-timeline-filter.meta.js

@@ -36,8 +36,11 @@ function route(url,origin) {
   return kind === 'home' ? 'read' : kind;
 }
 
-function observeResponses(page, { metrics, begin, accept, keyById }) {
-  const skipped = () => metrics.count('apiSkipped');
+function observeResponses(page, { metrics, begin, accept, keyById, diagnose }) {
+  const skipped = () => {
+    metrics.count('apiSkipped');
+    diagnose?.('跳过响应，正文不可读、过大或解析失败');
+  };
   const read = (value, ticket) => {
     const start = performance.now();
     try {
@@ -65,6 +68,7 @@ function observeResponses(page, { metrics, begin, accept, keyById }) {
     return ticket;
   }
   return observeJSON(page,{ beginRead, consume:read, skipped,
+    failed:(_,status)=>diagnose?.('请求失败 · HTTP '+Number(status)),
     matches:(url,ticket)=>route(url,location.origin)===ticket.action });
 }
 

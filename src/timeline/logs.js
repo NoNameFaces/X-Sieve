@@ -42,29 +42,33 @@ function createLogs(legacy) {
   async function flush() {
     const batch = pending;
     pending = [];
-    let latest;
+    let latest, failed = false;
     try {
       await locked(() => {
         latest = read();
         let changed = false;
-        for (const {entry,stamp} of batch) {
-          if (mergeLog(latest,entry,stamp)) changed = true;
+        for (const item of batch) {
+          const updated = mergeLog(latest,item.entry,item.stamp);
+          if (updated) changed = true;
+          if (item.report) item.status = !updated ? '重复' : latest[0]===item.entry ? '新增' : '合并';
         }
         if (changed) GM_setValue(logKey,latest);
         rows = latest;
       });
     } catch (e) {
+      failed = true;
       for (const {entry,stamp} of batch) mergeLog(rows,entry,stamp);
       warn('保存屏蔽日志失败，本页仍继续过滤',e);
     }
+    for (const item of batch) item.report?.(failed ? '保存失败' : item.status);
     renderLogs(rows);
   }
-  function add(author,reasons,article,info) {
+  function add(author,reasons,article,info,report) {
     const {tweetId,body,fingerprint,stamp} = info;
     const entry = {time:Date.now(),tweetId,fingerprint,username:author.handle,displayName:author.displayName||'',
       reasons:[...new Set(reasons)],snippet:(body||article.innerText||'').replace(/\s+/g,' ').trim().slice(0,240)};
     if (!pending.length) queueMicrotask(flush);
-    pending.push({entry,stamp});
+    pending.push({entry,stamp,report});
   }
   async function clear() {
     await locked(() => {
