@@ -37,7 +37,7 @@ test('0.9.2 format-4 backup defaults new switches, retains hand-edited settings'
   assert.throws(()=>parseConfig(JSON.stringify(config)));
 });
 
-test('dual-source merge stays incremental, missing/duplicate/rank disorder rejected', () => {
+test('dual-source merge stays incremental, short rank accepted, duplicate/rank disorder rejected', () => {
   const state={rank041:true,accounts:{}};
   const boards=createRankings({store:{state}});
   const list=[['B',100],['A',90]];
@@ -46,7 +46,9 @@ test('dual-source merge stays incremental, missing/duplicate/rank disorder rejec
   assert.equal(boards.mergeRows('xbangdan',validateRank(list,2),3),0);
   assert.equal(state.accounts.a.xbluev.addedAt,1);
   assert.equal(state.accounts.a.xbangdan.lastSeenAt,3);
-  assert.throws(()=>validateRank(list,3));
+  assert.equal(validateRank(list,3).length,2);
+  assert.throws(()=>validateRank([],3));
+  assert.throws(()=>validateRank(list,1));
   assert.throws(()=>validateRank([list[0],['b',90]],2));
   assert.throws(()=>validateRank(list.reverse(),2));
 });

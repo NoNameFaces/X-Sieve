@@ -1,4 +1,3 @@
-import { runRankWorker } from "./sources/xbangdan.js";
 import { createRankings } from "./sources/rankings.js";
 import { prepareFollowWorker, launchFollowWorker, currentUser } from "./following/worker.js";
 import { createFollowing } from "./following/snapshot.js";
@@ -14,7 +13,6 @@ import { createUI } from "./ui/panel.js";
 import { css } from "./ui/panel.css";
 
 function main(popupReader) {
-  if (location.hostname === 'xbangdan.com') return runRankWorker();
   readErrors();
   const store = openStore();
   if (!store) return;

@@ -3,6 +3,7 @@ import { DEFAULTS, prefs09, advanced, advancedNumbers } from "./state.js";
 import { validTargets, groupTargets, readTargets, defaultCrypto, defaultFollow, legacyTargets } from "../rules/keywords.js";
 import { validSnapshot } from "../following/snapshot.js";
 import { registrationDefaults, validRegistration } from "../rules/registration.js";
+import { readBoardStats } from "../sources/schedule.js";
 
 const configType='x-timeline-filter';
 const scopeNames={zhBlue:'中文正文 · 蓝V',blue:'全部蓝V',all:'全部账号'};
@@ -12,10 +13,11 @@ function exportConfig(dock, state, snapshot) {
   const settings=Object.fromEntries(configKeys.map(k=>[k,state.settings[k]]));
   const day=new Date().toISOString().slice(0,10);
   download('x-timeline-filter-config-'+day+'.json',{
-    type:configType,format:4,version:'2.3.0',exportedAt:new Date().toISOString(),
+    type:configType,format:4,version:'2.4.0',exportedAt:new Date().toISOString(),
     settings,dock,cryptoTargets:state.cryptoTargets,followBaitTargets:state.followBaitTargets,
     cryptoTerms:state.cryptoTerms,followBaitTerms:state.followBaitTerms,
     groups:state.groups,whitelist:state.whitelist,following:snapshot,accounts:state.accounts,
+    boardStats:state.boardStats,
     lastSuccessfulUpdate:state.lastSuccessfulUpdate,lastXbangdanUpdate:state.lastXbangdanUpdate
   });
 }
@@ -98,7 +100,9 @@ function parseConfig(text) {
   if(following!==null)requireValid(validSnapshot(following),'关注名单');
   return {dock,following,values:{settings,groups,whitelist,accounts,cryptoTargets,followBaitTargets,cryptoTerms:terms(data.cryptoTerms),
     followBaitTerms:terms(data.followBaitTerms),lastSuccessfulUpdate:stamp(data.lastSuccessfulUpdate),
-    lastXbangdanUpdate:stamp(data.lastXbangdanUpdate),rank041:true}};
+    lastXbangdanUpdate:stamp(data.lastXbangdanUpdate),rank041:true,
+    boardStats:readBoardStats(data.boardStats),lastUpdateResult:'',lastXbangdanResult:'',
+    lastUpdateAdded:data.boardStats?.xbluev?.added || 0}};
 }
 
 export { exportConfig, parseConfig, scopeNames, rateWarning };

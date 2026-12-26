@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Timeline Filter - BlueV Edition
 // @namespace    local.x.timeline.filter
-// @version      2.3.0
+// @version      2.4.0
 // @homepageURL  https://github.com/NoNameFaces/X-Sieve
 // @supportURL   https://github.com/NoNameFaces/X-Sieve/issues
 // @updateURL    https://raw.githubusercontent.com/NoNameFaces/X-Sieve/main/x-timeline-filter.meta.js
@@ -9,7 +9,6 @@
 // @description  复用 X 时间线资料，按关键词、双榜单、注册时间和日均发帖量过滤，自动放行已关注作者。
 // @match        https://x.com/*
 // @match        https://twitter.com/*
-// @match        https://xbangdan.com/accounts/*
 // @grant        unsafeWindow
 // @grant        GM_openInTab
 // @run-at       document-start
@@ -58,127 +57,8 @@ function download(name, value) {
 return { delay, norm, accountKey, parseTerms, $, download };
 })();
 
-// src/sources/xbangdan.js
-const _m2 = (() => {
-const { delay } = _m3;
-
-const jobKey = 'xtf_rank_job_041';
-const validRankLimit=n=>Number.isInteger(n)&&n>=1&&n<=5000;
-const rankTimeout=n=>Math.max(180000,n*150);
-async function collect(limit=1000) {
-  if(!validRankLimit(limit))throw Error('X榜单抓取人数应为 1 至 5000');
-  const visible = e=>e.getClientRects().length && !e.disabled;
-  const label = e=>e.textContent.trim().replace(/\s/g,'');
-  const find = re=>{
-    for(const q of ['button,a,[role=button],label','span,li,div']){
-      const e=[...document.querySelectorAll(q)].find(e=>e.childElementCount<4&&re.test(label(e))&&visible(e));
-      if(e)return e;
-    }
-  };
-  const selected = e=>!!e && (e.matches('[aria-selected=true],[aria-pressed=true],[data-active=true],:checked') ||
-    /(^|[ _-])(active|selected|on|current|checked)([ _-]|$)/i.test(e.className) || !!e.querySelector('input:checked'));
-  async function until(fn,msg,n=16){
-    for(let i=0;i<n;i++){const v=fn();if(v)return v;await delay(600)}
-    throw Error(msg);
-  }
-  const yesterday=()=>find(/^昨日$/);
-  const metric=/^(昨日)?(评论|回帖|回复)(数|量)?[↓↑▼▲↕]?$/;
-  const select=()=>[...document.querySelectorAll('select')].find(s=>[...s.options].some(o=>metric.test(label(o))));
-  const isMetric=()=>select()?metric.test(label(select().selectedOptions[0])):selected(find(metric));
-  const day=await until(yesterday,'未找到昨日按钮，请检查站点验证或登录状态',30);
-  if(!selected(day)) day.click();
-  await until(()=>selected(yesterday()),'无法确认昨日已选中');
-  await delay(1100);
-  if(!isMetric()){
-    const s=select();
-    if(s){s.selectedIndex=[...s.options].findIndex(o=>metric.test(label(o)));s.dispatchEvent(new Event('input',{bubbles:true}));s.dispatchEvent(new Event('change',{bubbles:true}))}
-    else (await until(()=>find(metric),'找不到评论排序')).click();
-  }
-  await delay(1500);
-  function read(){
-    if(!selected(yesterday())||!isMetric())return;
-    for(const table of document.querySelectorAll('table')){
-      if(!visible(table))continue;
-      const head=[...table.rows[0]?.cells||[]].map(label);
-      const col=head.findIndex(t=>metric.test(t.replace(/[（(]?估算[）)]?|[?？]/g,'')));
-      if(col<0||!head.includes('账号'))continue;
-      const rows=[];
-      for(const tr of [...table.rows].slice(1)){
-        if(!visible(tr))continue;
-        const a=tr.cells[head.indexOf('账号')]?.querySelector('a[href*="x.com/"],a[href*="twitter.com/"]');
-        const user=a?.href.match(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com\/(\w{1,15})\/?(?:[?#].*)?$/i)?.[1];
-        const m=tr.cells[col]&&label(tr.cells[col]).replace(/[,，+≈~]/g,'').match(/^(\d+(?:\.\d+)?)(万|亿|[kKmM])?$/);
-        if(!user||!m)return;
-        rows.push([user,Number(m[1])*({万:1e4,亿:1e8,k:1e3,m:1e6}[m[2]?.toLowerCase()]||1)]);
-      }
-      if(rows.length)return rows;
-    }
-  }
-  let all=[],prev='',stalls=0;
-  while(all.length<limit){
-    const rows=await until(read,'无法确认昨日评论列或账号数据');
-    const sig=JSON.stringify(rows);
-    if(sig===prev){
-      if(++stalls>5)throw Error('榜单停止加载，仅取得 '+all.length+' 人，未入库');
-    }else{
-      stalls=0;
-      if(all.length&&rows[0][0]===all[0][0]){
-        if(JSON.stringify(rows.slice(0,all.length))!==JSON.stringify(all))throw Error('加载过程中排名变化');
-        all=rows;
-      }else all.push(...rows);
-      prev=sig;
-    }
-    if(all.length>=limit)break;
-    const next=find(/^(下一页|加载更多|查看更多账号|更多账号|下页|›|→)$/);
-    if(next&&!stalls)next.click();
-    else {
-      const end=[...document.querySelectorAll('table')].find(t=>visible(t)&&t.rows[0]?.innerText.includes('账号'))?.rows;
-      end?.[end.length-1]?.scrollIntoView({block:'center'});
-      window.dispatchEvent(new Event('scroll'));
-    }
-    await delay(1500);
-  }
-  return all.slice(0,limit);
-}
-function runRankWorker() {
-  const run=()=>{
-    const job=GM_getValue(jobKey,null);
-    if(!job||location.hash!=='#xtf-'+job.id||job.error||job.rows||!validRankLimit(job.limit)||
-       Date.now()-job.time>=rankTimeout(job.limit))return;
-    const finish=result=>{if(GM_getValue(jobKey,null)?.id===job.id)GM_setValue(jobKey,{...job,...result})};
-    collect(job.limit).then(rows=>finish({rows})).catch(e=>finish({error:e.message}));
-  };
-  if(document.readyState==='complete')run();else window.addEventListener('load',run,{once:true});
-}
-async function fetchRank(limit){
-  if(!validRankLimit(limit))throw Error('X榜单抓取人数应为 1 至 5000');
-  const old=GM_getValue(jobKey,null);
-  if(old&&!old.rows&&!old.error&&Date.now()-old.time<rankTimeout(old.limit||1000))throw Error('其他标签页正在更新');
-  const id=crypto.randomUUID(),time=Date.now();
-  GM_setValue(jobKey,{id,time,limit});
-  let tab;
-  try{
-    tab=GM_openInTab('https://xbangdan.com/accounts/#xtf-'+id,{active:false,insert:true});
-    while(Date.now()-time<rankTimeout(limit)){
-      await delay(1000);
-      const j=GM_getValue(jobKey,null);
-      if(j?.id!==id)throw Error('更新被中断');
-      if(j.error)throw Error(j.error);
-      if(j.rows)return j.rows;
-      if(tab?.closed)break;
-    }
-    throw Error('榜单标签页关闭或超时，请检查油猴权限和网站验证');
-  }finally{
-    tab?.close?.();
-    if(GM_getValue(jobKey,null)?.id===id)GM_setValue(jobKey,null);
-  }
-}
-
-return { runRankWorker, fetchRank, validRankLimit, collect };
-})();
-
 // src/core/alerts.js
-const _m5 = (() => {
+const _m4 = (() => {
 const { delay } = _m3;
 
 const warnings=new Map();
@@ -257,7 +137,7 @@ return { readErrors, warn, chime, errors, primeAudio, listenAudio, setAlertPrefs
 })();
 
 // src/core/request.js
-const _m6 = (() => {
+const _m5 = (() => {
 function retrySecondsFrom(headers){
   const raw=headers?.match(/^retry-after:[ \t]*([^\r\n]+)/im)?.[1]?.trim();
   if(!raw)return 0;
@@ -265,10 +145,10 @@ function retrySecondsFrom(headers){
   const when=Date.parse(raw);
   return Number.isFinite(when)?Math.max(0,Math.ceil((when-Date.now())/1000)):0;
 }
-function gmRequest(url, responseType = 'text') {
+function gmRequest(url, responseType = 'text', { nocache = false, timeout = 25000 } = {}) {
   return new Promise((resolve, reject) => {
     GM_xmlhttpRequest({
-      method: 'GET', url, responseType, timeout: 25000,
+      method: 'GET', url, responseType, timeout, nocache,
       headers: { 'Accept': 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8' },
       onload: r => r.status >= 200 && r.status < 300 ? resolve(r.response || r.responseText) : reject(Object.assign(new Error(`HTTP ${r.status}`), { status: r.status, retryAfter: retrySecondsFrom(r.responseHeaders) })),
       onabort:()=>reject(new Error('请求中断')),
@@ -279,6 +159,52 @@ function gmRequest(url, responseType = 'text') {
 }
 
 return { gmRequest };
+})();
+
+// src/sources/xbangdan.js
+const _m6 = (() => {
+const { accountKey } = _m3;
+
+// The public account board downloads one table and paginates it in memory.
+// Resolve columns by name. Never fall back to today's replies or the default board.
+const rankURL = 'https://xbangdan.com/accounts/data.json';
+const validRankLimit = n => Number.isInteger(n) && n >= 1 && n <= 5000;
+function amount(value) {
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) value = Number(value);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+function parseReplyBoard(raw, limit = 1000) {
+  if (!validRankLimit(limit)) throw Error('X榜单抓取上限应为 1 至 5000');
+  let data = raw;
+  if (typeof raw === 'string') {
+    try { data = JSON.parse(raw.replace(/^\uFEFF/, '')); }
+    catch { throw Error('未取得 X榜单 JSON 数据'); }
+  }
+  if (!Array.isArray(data?.cols) || !Array.isArray(data.rows)) throw Error('X榜单数据格式变化');
+  const { cols, rows } = data;
+  const handle = cols.indexOf('h'), replies = cols.indexOf('reply_d');
+  if (handle < 0 || replies < 0 || handle !== cols.lastIndexOf('h') || replies !== cols.lastIndexOf('reply_d')) {
+    throw Error('无法确认账号和昨日评论列');
+  }
+
+  // Clicking 昨日 and then 评论 keeps the previous views order for tied counts.
+  const views = cols.indexOf('views_d'), today = cols.indexOf('views_t');
+  const unique = new Map();
+  for (const row of rows) {
+    if (!Array.isArray(row) || typeof row[handle] !== 'string') continue;
+    const username = row[handle].trim().replace(/^@/, '');
+    const count = amount(row[replies]);
+    if (!/^\w{1,15}$/.test(username) || count === null) continue;
+    const key = accountKey(username);
+    if (unique.has(key) && unique.get(key).count >= count) continue;
+    unique.set(key, { username, count, views:amount(row[views]) ?? -1, today:amount(row[today]) ?? -1 });
+  }
+  return [...unique.values()]
+    .sort((a,b) => b.count - a.count || b.views - a.views || b.today - a.today)
+    .slice(0,limit).map(({username,count}) => [username,count]);
+}
+
+return { rankURL, validRankLimit, parseReplyBoard };
 })();
 
 // src/sources/xbluev.js
@@ -293,6 +219,17 @@ function parseBoardPage(html) {
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const text = (doc.body?.innerText || doc.body?.textContent || '').replace(/\s+/g, ' ');
   const found = new Map();
+  // Prefer the dedicated rank, handle and delta fields. Names may contain
+  // another @handle, and the fan change on the same row also starts with +.
+  for (const row of doc.querySelectorAll('li.bp-row')) {
+    const handle = row.querySelector('.bp-id small')?.textContent.trim().match(/^@(\w{1,15})$/)?.[1];
+    const rank = Number(row.querySelector('.bp-rank')?.textContent.trim().replace(/,/g,''));
+    const delta = row.querySelector('.bp-val')?.textContent.replace(/[\s,]/g,'').match(/^\+?(\d+)条$/);
+    if (!handle || !Number.isSafeInteger(rank) || rank < 1 || !delta) continue;
+    const key = handle.toLowerCase();
+    if (!found.has(key)) found.set(key, { username:handle, rank, dailyPosts:Number(delta[1]), source:'xbluev' });
+  }
+  if (found.size) return [...found.values()];
   const re = /(?:^|\s)(\d{1,5})\s+\d{1,5}\s+(.{1,100}?)\s+@([A-Za-z0-9_]{1,15})\s+总帖数.{0,100}?\+([\d,]+)\s*条/g;
   let m;
   while ((m = re.exec(text))) {
@@ -330,10 +267,65 @@ function parseBoardPage(html) {
 return { parseBoardPage };
 })();
 
-// src/ui/base.js
+// src/sources/schedule.js
 const _m8 = (() => {
+// The sources have independent schedules. Only a nonempty, deduplicated
+// batch is a sample. A saved page replaces this run's provisional sample.
+const boards = {
+  xbangdan: { name:'X榜单', enabled:'xbangdanListEnabled', limit:'xbangdanTopN',
+    stamp:'lastXbangdanUpdate', result:'lastXbangdanResult', metric:'replyRequests' },
+  xbluev: { name:'xbluev', enabled:'cumulativeListEnabled', limit:'topN',
+    stamp:'lastSuccessfulUpdate', result:'lastUpdateResult', metric:'boardRequests' }
+};
+const hour = 3600000;
+const maxHours = 168;
+const baseHours = n => Number.isInteger(n) && n >= 1 && n <= maxHours ? n : 12;
+const maxStep = base => Math.ceil(Math.log2(maxHours / baseHours(base)));
+const pageJitter = (random = Math.random) => Math.floor(random() * 10001);
+
+function intervalHours(base, stats) {
+  return Math.min(maxHours, baseHours(base) * 2 ** (stats?.step || 0));
+}
+function nextStats(previous, count, added, limit, base) {
+  if (!Number.isInteger(count) || count < 1 || count > limit ||
+      !Number.isInteger(added) || added < 0 || added > count) throw Error('无效的榜单统计');
+  const runs = (previous?.runs || 0) + 1;
+  let step = Math.min(previous?.step || 0, maxStep(base));
+  if (runs > 1 && added / count < 0.05) step++;
+  else if (added / count >= 0.10) step--;
+  step = Math.max(0, Math.min(step, maxStep(base), runs - 1));
+  return { runs, step, count, added, limit };
+}
+function schedule(state, source) {
+  const hours = intervalHours(state.settings.updateHours, state.boardStats?.[source]);
+  const last = state[boards[source].stamp] || 0;
+  const hold = state.boardHold?.[source] || 0;
+  return { hours, hold, next:Math.max(last ? last + hours * hour : 0, hold) };
+}
+// Only copy known numerical fields from a backup. Cooldowns stay local.
+function readBoardStats(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('榜单统计格式无效');
+  const result = {};
+  for (const name of Object.keys(boards)) {
+    if (!Object.hasOwn(input,name)) continue;
+    const { runs, step, count, added, limit } = input[name] || {};
+    if (![runs,step,count,added,limit].every(Number.isSafeInteger) ||
+        runs < 1 || step < 0 || step > Math.min(runs - 1, maxStep(1)) ||
+        count < 1 || count > limit || limit > 5000 || added < 0 || added > count) {
+      throw Error('榜单统计格式无效');
+    }
+    result[name] = { runs, step, count, added, limit };
+  }
+  return result;
+}
+
+return { boards, pageJitter, intervalHours, nextStats, schedule, readBoardStats };
+})();
+
+// src/ui/base.js
+const _m9 = (() => {
 const { $ } = _m3;
-const { warn } = _m5;
+const { warn } = _m4;
 
 let noteTimer;
 function note(message){
@@ -352,125 +344,182 @@ return { note, bind, clearNote };
 })();
 
 // src/sources/rankings.js
-const _m4 = (() => {
+const _m2 = (() => {
 const { accountKey, delay, parseTerms } = _m3;
-const { warn } = _m5;
-const { gmRequest } = _m6;
-const { fetchRank, validRankLimit } = _m2;
+const { warn } = _m4;
+const { gmRequest } = _m5;
+const { rankURL, parseReplyBoard, validRankLimit } = _m6;
 const { parseBoardPage } = _m7;
-const { note } = _m8;
+const { boards, nextStats, schedule, pageJitter } = _m8;
+const { note } = _m9;
 
-function validateRank(rows,limit=1000){
-  const seen=new Set();
-  if(!validRankLimit(limit)||rows.length!==limit)throw Error('未取得完整前 '+limit+' 名');
-  return rows.map(([username,replies],i)=>{
-    const key=accountKey(username);
-    if(!/^\w{1,15}$/.test(username)||seen.has(key)||!Number.isFinite(replies)||replies<0||(i&&replies>rows[i-1][1]))throw Error('第 '+(i+1)+' 名重复、无效或未降序');
+function validateRank(rows, limit = 1000) {
+  const seen = new Set();
+  if (!validRankLimit(limit) || !rows.length || rows.length > limit) throw Error('昨日评论榜无有效数据或超出上限');
+  return rows.map(([username,replies],i) => {
+    const key = accountKey(username);
+    if (typeof username !== 'string' || !/^\w{1,15}$/.test(username) || seen.has(key) ||
+        !Number.isSafeInteger(replies) || replies < 0 || (i && replies > rows[i-1][1])) {
+      throw Error('第 '+(i+1)+' 名重复、无效或未降序');
+    }
     seen.add(key);
-    return {username,replies,rank:i+1};
+    return { username, replies, rank:i+1, source:'xbangdan' };
   });
 }
-function createRankings(app) {
-  const { state, save } = app.store;
+
+function createRankings(app, { request = gmRequest, pause = delay, random = Math.random,
+    parseBlue = parseBoardPage, notify = warn, now = Date.now } = {}) {
+  const { state, save, syncBoards } = app.store;
   const renderStats = () => app.ui.renderStats();
   const reprocessTimeline = () => app.timeline.reprocessTimeline();
-  state.accounts=Object.assign(Object.create(null),state.accounts);
-  if(!state.rank041){
-    mergeRows('xbluev',Object.values(state.cumulativeAccounts),state.lastSuccessfulUpdate||Date.now());
-    state.legacyXbangdan=state.xbangdanAccounts;
-    state.lastXbangdanUpdate=0;state.lastXbangdanResult='';
-    state.rank041=true;
+  state.accounts = Object.assign(Object.create(null),state.accounts);
+  state.boardStats ??= {};
+  state.boardHold ??= {};
+  if (!state.rank041) {
+    mergeRows('xbluev',Object.values(state.cumulativeAccounts || {}),state.lastSuccessfulUpdate || now());
+    state.legacyXbangdan = state.xbangdanAccounts;
+    state.lastXbangdanUpdate = 0;
+    state.lastXbangdanResult = '';
+    state.rank041 = true;
   }
-  delete state.cumulativeAccounts;delete state.xbangdanAccounts;
-  async function updateBlueVList(force = false) {
-    const revision=app.store.revision;
-    const now = Date.now();
-    const interval = Math.max(1, Number(state.settings.updateHours) || 12) * 3600000;
-    if (!force && now - (state.lastSuccessfulUpdate || 0) < interval) return { skipped: true };
-    if (state._updating) return { busy: true };
-    state._updating = true;
-    save();
-    let all = [];
-    try {
-      const pageSize = 50;
-      const pages = Math.ceil(Math.max(1, Number(state.settings.topN) || 1000) / pageSize);
-      for (let page = 1; page <= pages; page++) {
-        const url = `https://xbluev.com/zh/boards?board=posts${page > 1 ? `&page=${page}` : ''}&view=full`;
-        app.metrics.count("boardRequests");
-        const html = await gmRequest(url);
-        if(revision!==app.store.revision)return;
-        const rows = parseBoardPage(html);
-        if (!rows.length) throw new Error(`第 ${page} 页未解析到账号，停止更新以保护旧名单`);
-        all.push(...rows);
-        if (page < pages) await delay(Math.max(250, Number(state.settings.scrapeDelayMs) || 650));
-      }
-      all.sort((a, b) => a.rank - b.rank);
-      all = all.slice(0, Math.max(1, Number(state.settings.topN) || 1000));
-      if (all.length < Math.min(50, Number(state.settings.topN) || 1000)) {
-        throw new Error(`只抓到 ${all.length} 个账号，数据不足，保留旧名单`);
-      }
+  delete state.cumulativeAccounts;
+  delete state.xbangdanAccounts;
 
-      if(new Set(all.map(r=>accountKey(r.username))).size!==Number(state.settings.topN))throw Error('xbluev 数量不足或分页重复，保留旧名单');
-      const added=mergeRows('xbluev',all,now);
-      state.lastSuccessfulUpdate = now;
-      state.lastUpdateAdded = added;
-      state.lastUpdateResult = `成功：抓取 ${all.length} 个，新增 ${added} 个；累计 ${Object.keys(state.accounts).length} 个`;
-      save();
-      return { added, count: all.length };
-    } catch (e) {
-      state.lastUpdateResult = `失败：${e.message}`;
-      save();
-      throw e;
-    } finally {
-      state._updating = false;
-      save();
+  function mergeRows(source, rows, time) {
+    let added = 0;
+    for (const item of rows) {
+      const key = accountKey(item.username);
+      const current = state.accounts[key];
+      if (!current) added++;
+      state.accounts[key] = { ...current, username:item.username,
+        [source]:{ ...item, addedAt:current?.[source]?.addedAt ?? time, lastSeenAt:time } };
     }
-  }
-
-
-  function mergeRows(source,rows,now){
-    const accounts=Object.assign(Object.create(null),state.accounts);
-    let added=0;
-    for(const item of rows){
-      const k=accountKey(item.username);
-      if(!accounts[k])added++;
-      accounts[k]={...accounts[k],username:item.username,[source]:{...item,addedAt:accounts[k]?.[source]?.addedAt||now,lastSeenAt:now}};
-    }
-    state.accounts=accounts;
     return added;
   }
-  async function updateXbangdanList(force=false){
-    if(!force&&Date.now()-state.lastXbangdanUpdate<state.settings.updateHours*3600000)return;
-    try{
-      const revision=app.store.revision;
-      const limit=state.settings.xbangdanTopN;
-      app.metrics.count("boardJobs");
-      const rows=validateRank(await fetchRank(limit),limit);
-      if(revision!==app.store.revision)return;
-      if(limit!==state.settings.xbangdanTopN)throw Error('抓取人数已改变，请按新设置重新更新');
-      const added=mergeRows('xbangdan',rows,Date.now());
-      state.lastXbangdanUpdate=Date.now();
-      state.lastXbangdanResult='昨日评论 '+limit+' 人，合并新增 '+added;
-    }catch(e){state.lastXbangdanResult='失败：'+e.message;throw e}
-    finally{save()}
-  }
-  let running=false;
-  async function refresh(force=false){
-    if(running)return;
-    running=true;
-    try{
-      renderStats();
-      const before=[state.lastSuccessfulUpdate,state.lastXbangdanUpdate];
-      await Promise.all([['xbluev',updateBlueVList],['X榜单',updateXbangdanList]].map(async ([name,fn])=>{
-        try{await fn(force)}catch(e){warn(name,e)}
-      }));
-      for(const [name,last] of [['xbluev',state.lastSuccessfulUpdate],['X榜单',state.lastXbangdanUpdate]]){
-        if(last&&Date.now()-last>state.settings.updateHours*7200000)warn(name,'累计名单已超过两个更新周期未更新');
+
+  let running = false;
+  const progress = {};
+  async function update(source, force) {
+    const spec = boards[source], options = state.settings;
+    const limit = options[spec.limit];
+    const { next, hold } = schedule(state,source);
+    if (!options[spec.enabled] || (!force && (!options.enabled || now() < next)) || now() < hold) return;
+    if (!validRankLimit(limit)) throw Error('无效的榜单抓取上限');
+    const revision = app.store.revision;
+    let token = state.boardToken;
+    const current = () => revision === app.store.revision && !syncBoards?.() && token === state.boardToken &&
+      options[spec.limit] === limit && options[spec.enabled] && (force || options.enabled);
+    const previous = state.boardStats[source];
+    const reply = source === 'xbangdan';
+    const pages = reply ? 1 : Math.ceil(limit / 50);
+    const seen = new Set();
+    let added = 0;
+    function checkpoint(reason = '') {
+      const count = seen.size;
+      if (count) {
+        state.boardStats[source] = nextStats(previous,count,added,limit,options.updateHours);
+        state[spec.stamp] = now();
+        if (!reply) state.lastUpdateAdded = added;
+        state[spec.result] = (count < limit ? '部分成功' : '成功')+' · '+count+'/'+limit+' 人 · 新增 '+added+
+          (reason ? ' · '+reason : '');
+      } else {
+        state[spec.result] = '失败 · '+reason+'，保留旧名单';
       }
-      if(before[0]!==state.lastSuccessfulUpdate||before[1]!==state.lastXbangdanUpdate) reprocessTimeline();
-    }catch(e){warn('名单更新',e)}finally{running=false;renderStats()}
+      const ok = save(true);
+      token = state.boardToken;
+      return ok !== false;
+    }
+    try {
+      for (let page = 1; page <= pages && seen.size < limit; page++) {
+        if (!current()) return;
+        const label = reply ? '昨日评论榜' : '第 '+page+' / '+pages+' 页';
+        const saved = seen.size ? ' · 已收 '+seen.size+' 人' : '';
+        const fixed = page === 1 ? 0 : Math.max(250,Number(options.scrapeDelayMs) || 650);
+        const wait = fixed + pageJitter(random);
+        progress[source] = label+saved+' · 等待 '+(wait/1000).toFixed(1)+' 秒';
+        renderStats();
+        await pause(wait);
+        if (!current()) return;
+        progress[source] = label+saved+' · 读取中';
+        renderStats();
+        const url = reply ? rankURL :
+          'https://xbluev.com/zh/boards?board=posts&view=full'+(page > 1 ? '&page='+page : '');
+        let batch;
+        try {
+          app.metrics.count(spec.metric);
+          const raw = await request(url,'text',{ nocache:true, timeout:60000 });
+          if (!current()) return;
+          if (typeof raw === 'string' && /<(?:!doctype\s+html|html)\b/i.test(raw.slice(0,400)) &&
+              /(?:cf-chl-|\/cdn-cgi\/challenge-platform|正在进行安全验证|Just a moment\.\.\.)/i.test(raw.slice(0,12000))) {
+            throw Error('站点要求验证，可自行访问该站后重试');
+          }
+          const rows = reply ? validateRank(parseReplyBoard(raw,limit),limit)
+            : parseBlue(raw).sort((a,b) => a.rank - b.rank);
+          batch = [];
+          for (const row of rows) {
+            if (!row || typeof row.username !== 'string' || !/^\w{1,15}$/.test(row.username) ||
+                !Number.isSafeInteger(row.rank) || row.rank < 1 ||
+                (!reply && (!Number.isSafeInteger(row.dailyPosts) || row.dailyPosts < 0))) continue;
+            const key = accountKey(row.username);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            batch.push(row);
+            if (seen.size === limit) break;
+          }
+          if (!batch.length) throw Error(rows.length ? '没有新的有效行' : '未解析到账号');
+        } catch (error) {
+          if (!current()) return;
+          const retry = Number(error.retryAfter) || (error.status === 429 ? 1800 : 0);
+          if (retry > 0 && Number.isFinite(retry)) state.boardHold[source] = now() + retry * 1000;
+          const problem = error.status === 403 ? Error('HTTP 403，访问受限，请检查站点验证') : error;
+          checkpoint(label+' · '+problem.message);
+          if (!seen.size) notify(spec.name,problem);
+          return;
+        }
+        added += mergeRows(source,batch,now());
+        delete state.boardHold[source];
+        // If the tab closes between pages the valid prefix is already durable.
+        if (!checkpoint()) return;
+      }
+    } finally {
+      delete progress[source];
+      renderStats();
+      if (seen.size && revision === app.store.revision) reprocessTimeline();
+    }
+  }
+
+  async function refresh(force = false) {
+    if (running) return;
+    running = true;
+    async function run() {
+      if (syncBoards?.()) reprocessTimeline();
+      const revision = app.store.revision;
+      // Fixed order gives a shared new handle to exactly one source per run.
+      for (const [source,spec] of Object.entries(boards)) {
+        if (revision !== app.store.revision) break;
+        try { await update(source,force); }
+        catch (e) { notify(spec.name,e); }
+        const { hours } = schedule(state,source);
+        const last = state[spec.stamp];
+        if (state.settings[spec.enabled] && last && now()-last > hours*7200000) {
+          notify(spec.name,'累计名单已超过两个更新周期未更新');
+        }
+      }
+    }
+    try {
+      renderStats();
+      const locks = globalThis.navigator?.locks;
+      if (locks?.request) {
+        await locks.request('xtf-board-refresh',{ifAvailable:true},lock => {
+          if (lock) return run();
+          if (force) note('其他标签页正在更新榜单');
+        });
+      } else await run();
+    } catch (e) { notify('名单更新',e); }
+    finally { running = false; renderStats(); }
   }
   function importAccounts(text) {
+    syncBoards?.();
     const next=Object.assign(Object.create(null),state.accounts);
     const now=Date.now();
     const touched=new Set();
@@ -513,19 +562,19 @@ function createRankings(app) {
     if(!confirm('合并 '+touched.size+' 个账号，新增 '+newCount+' 个？已有记录会保留。'+
       (skippedLegacy?'旧版 X榜单默认榜将跳过。':'')))return;
     state.accounts=next;
-    const saved=save();
+    const saved=save(true);
     renderStats();
     reprocessTimeline();
     if(saved)note('已合并，新增 '+newCount+' 个账号');
   }
-  return { refresh, importAccounts, get running(){return running}, updateXbangdanList, mergeRows };
+  return { refresh, importAccounts, get running(){return running}, progress, mergeRows };
 }
 
 return { createRankings, validateRank };
 })();
 
 // src/metadata/extract.js
-const _m11 = (() => {
+const _m12 = (() => {
 // Accept explicit user fields only. A tweet has its own created_at, and an
 // author's following count is not a relationship with the current viewer.
 function parseDate(value) {
@@ -604,7 +653,7 @@ return { extractUsers, userFields, parseDate };
 })();
 
 // src/metadata/network.js
-const _m12 = (() => {
+const _m13 = (() => {
 // Passive, read-only JSON tap shared by the timeline and the one-off import tab.
 // Each caller selects only the operations it needs, before any body is copied.
 const maxSize = 6 * 1024 * 1024;
@@ -701,9 +750,9 @@ return { observeJSON };
 })();
 
 // src/following/web.js
-const _m10 = (() => {
-const { userFields } = _m11;
-const { observeJSON } = _m12;
+const _m11 = (() => {
+const { userFields } = _m12;
+const { observeJSON } = _m13;
 
 const userId = value => typeof value === 'string' && /^\d{1,24}$/.test(value) ? value : '';
 
@@ -808,10 +857,10 @@ return { followOperation, profileSummary, webFollowing, listenFollowing };
 })();
 
 // src/following/worker.js
-const _m9 = (() => {
+const _m10 = (() => {
 const { delay } = _m3;
-const { warn } = _m5;
-const { listenFollowing } = _m10;
+const { warn } = _m4;
+const { listenFollowing } = _m11;
 
 // Read only the logged-in user's profile and Following tab. No cookies or API tokens.
 const followJobKey='xtf_follow_job_08';
@@ -1051,7 +1100,7 @@ return { currentUser, followJobKey, followExpiry, prepareFollowWorker, launchFol
 })();
 
 // src/following/official.js
-const _m14 = (() => {
+const _m15 = (() => {
 // Optional, explicitly invoked X API v2 client. The default importer never
 // uses this client. Never put the user's OAuth token in the page, GM storage,
 // URLs, progress reports, exported configuration or error messages.
@@ -1193,12 +1242,12 @@ return { chooseTokenFile, readFollowingV2, syncViaAPI };
 })();
 
 // src/following/snapshot.js
-const _m13 = (() => {
-const { chooseTokenFile, syncViaAPI } = _m14;
+const _m14 = (() => {
+const { chooseTokenFile, syncViaAPI } = _m15;
 const { delay, $, accountKey } = _m3;
-const { warn } = _m5;
-const { note } = _m8;
-const { currentUser, followJobKey, followExpiry } = _m9;
+const { warn } = _m4;
+const { note } = _m9;
+const { currentUser, followJobKey, followExpiry } = _m10;
 
 const followKey=owner=>'xtf_following_08_'+owner;
 function validSnapshot(data){
@@ -1396,7 +1445,7 @@ return { createFollowing, followKey, validSnapshot, pendingKey };
 })();
 
 // src/rules/keywords.js
-const _m16 = (() => {
+const _m17 = (() => {
 const { norm } = _m3;
 
 const fieldNames={name:'名称',post:'正文',bio:'简介'};
@@ -1454,7 +1503,7 @@ return { compileRules, checkField, fieldNames, legacyTargets, validTargets, read
 })();
 
 // src/rules/registration.js
-const _m17 = (() => {
+const _m18 = (() => {
 // Account creation only. The metadata layer normalizes author timestamps to ISO.
 const registrationDefaults = {
   registrationEnabled: false, registrationMode: 'thisMonth',
@@ -1531,12 +1580,24 @@ return { registrationDefaults, registrationModes, validRegistration, registratio
 })();
 
 // src/core/state.js
-const _m15 = (() => {
-const { warn, setAlertPrefs } = _m5;
-const { validTargets, defaultCrypto, defaultFollow, legacyTargets, groupTargets } = _m16;
-const { registrationDefaults, validRegistration } = _m17;
+const _m16 = (() => {
+const { warn, setAlertPrefs } = _m4;
+const { validTargets, defaultCrypto, defaultFollow, legacyTargets, groupTargets } = _m17;
+const { registrationDefaults, validRegistration } = _m18;
+const { readBoardStats } = _m8;
 
 const KEY = 'xtf_v1_state';
+const boardTokenKey = 'xtf_boards_revision';
+const boardKeys = ['accounts','boardStats','boardHold','lastSuccessfulUpdate','lastXbangdanUpdate',
+  'lastUpdateAdded','lastUpdateResult','lastXbangdanResult','boardToken','rank041'];
+
+// A long paginated refresh can overlap log/cache saves in other X tabs.
+// Publish a small change marker so they don't write an old list over a new page.
+function writeBoardState(data) {
+  data.boardToken = crypto.randomUUID();
+  GM_setValue(KEY,data);
+  GM_setValue(boardTokenKey,data.boardToken);
+}
 const advanced={
   queueDepth:25,windowMinutes:30,windowLimit:50,minGapSeconds:12,
   profileCacheHours:72,cooldownMinutes:60,pauseProfiles:false
@@ -1634,15 +1695,39 @@ function openStore() {
     if (!(until > Date.now())) delete state.profileFailCache[key];
   }
 
-  const save = () => {try{const data={...state};delete data._updating;GM_setValue(KEY,data);return true}catch(e){warn('写入失败，当前修改仅在本页生效',e);return false}};
-  return { state, save, revision: 0 };
+  try { state.boardStats = readBoardStats(state.boardStats); }
+  catch { state.boardStats = {}; }
+  state.boardHold = { ...state.boardHold };
+  function syncBoards() {
+    const token = GM_getValue(boardTokenKey,null);
+    if (!token || token === state.boardToken) return false;
+    const latest = GM_getValue(KEY,null);
+    if (!latest?.accounts || latest.boardToken !== token) return false;
+    for (const key of boardKeys) state[key] = latest[key];
+    state.accounts = Object.assign(Object.create(null),latest.accounts);
+    return true;
+  }
+  function save(boardsChanged = false) {
+    try {
+      if (boardsChanged) writeBoardState(state);
+      else {
+        syncBoards();
+        GM_setValue(KEY,state);
+      }
+      return true;
+    } catch (e) {
+      warn('写入失败，当前修改仅在本页生效',e);
+      return false;
+    }
+  }
+  return { state, save, syncBoards, revision: 0 };
 }
 
-return { KEY, advanced, advancedNumbers, prefs09, DEFAULTS, openStore };
+return { KEY, writeBoardState, advanced, advancedNumbers, prefs09, DEFAULTS, openStore };
 })();
 
 // src/core/metrics.js
-const _m18 = (() => {
+const _m19 = (() => {
 // Local to a tab, no tweet text, handle list or GM writes. Use a bounded
 // deduplication window so periodic DOM rescans do not inflate the totals.
 function createMetrics() {
@@ -1670,7 +1755,7 @@ return { createMetrics };
 })();
 
 // src/timeline/early.js
-const _m20 = (() => {
+const _m21 = (() => {
 // Only the tweet's own author and text may be paired. A nested quote can
 // get its own plan, but must never supply text to the outer card.
 function projectTweet(node) {
@@ -1738,10 +1823,10 @@ return { createEarlyFilter, projectTweet };
 })();
 
 // src/metadata/observe.js
-const _m19 = (() => {
-const { observeJSON } = _m12;
-const { projectTweet } = _m20;
-const { extractUsers } = _m11;
+const _m20 = (() => {
+const { observeJSON } = _m13;
+const { projectTweet } = _m21;
+const { extractUsers } = _m12;
 
 const reads = new Set([
   'TweetDetail','TweetResultByRestId','TweetResultsByRestIds',
@@ -1813,8 +1898,8 @@ return { observeResponses, route, classifyURL };
 })();
 
 // src/metadata/cache.js
-const _m21 = (() => {
-const { parseDate } = _m11;
+const _m22 = (() => {
+const { parseDate } = _m12;
 
 const profileKeys = ['bio', 'statusesCount', 'createdAt'];
 const apiKeys = [...profileKeys, 'following', 'blueVerified'];
@@ -1955,8 +2040,8 @@ return { createCache, relationTTL };
 })();
 
 // src/metadata/profile.js
-const _m23 = (() => {
-const { extractUsers } = _m11;
+const _m24 = (() => {
+const { extractUsers } = _m12;
 
 // The fallback page can contain suggested accounts. Never pick the first
 // status counter / description in the whole HTML or mistake it for the owner.
@@ -1987,12 +2072,12 @@ return { parseProfileHtml };
 })();
 
 // src/metadata/queue.js
-const _m22 = (() => {
+const _m23 = (() => {
 const { $ } = _m3;
-const { warn } = _m5;
-const { advanced, advancedNumbers } = _m15;
-const { gmRequest } = _m6;
-const { parseProfileHtml } = _m23;
+const { warn } = _m4;
+const { advanced, advancedNumbers } = _m16;
+const { gmRequest } = _m5;
+const { parseProfileHtml } = _m24;
 
 function createQueue(app) {
   const { state, save } = app.store;
@@ -2166,7 +2251,7 @@ return { createQueue };
 })();
 
 // src/rules/allowlist.js
-const _m26 = (() => {
+const _m27 = (() => {
 // Unknown is distinct from false. An explicit unfollow may supersede a snapshot,
 // but can never remove a user's manual exception.
 function exemption(key, lists, liveFollowing, useLive) {
@@ -2180,7 +2265,7 @@ return { exemption };
 })();
 
 // src/rules/lists.js
-const _m27 = (() => {
+const _m28 = (() => {
 function checkLists(opts, account, reasons) {
   if(opts.manualEnabled && account?.manual) reasons.push('手动导入名单');
   if (opts.cumulativeListEnabled && account?.xbluev) reasons.push('xbluev 累计名单');
@@ -2191,7 +2276,7 @@ return { checkLists };
 })();
 
 // src/rules/rate.js
-const _m28 = (() => {
+const _m29 = (() => {
 function withinScope(mode,blue,han) {
   return mode==='all' || (blue && (mode==='blue' || (mode==='zhBlue' && han)));
 }
@@ -2207,12 +2292,12 @@ return { withinScope, checkRate };
 })();
 
 // src/rules/engine.js
-const _m25 = (() => {
-const { exemption } = _m26;
-const { checkLists } = _m27;
-const { compileRules, checkField } = _m16;
-const { withinScope, checkRate } = _m28;
-const { checkRegistration } = _m17;
+const _m26 = (() => {
+const { exemption } = _m27;
+const { checkLists } = _m28;
+const { compileRules, checkField } = _m17;
+const { withinScope, checkRate } = _m29;
+const { checkRegistration } = _m18;
 
 // A pure decision. Only the queue may perform IO. All enabled bio groups share
 // one field; even an incomplete record may already justify a local match.
@@ -2278,7 +2363,7 @@ return { createEngine };
 })();
 
 // src/timeline/logs.js
-const _m29 = (() => {
+const _m30 = (() => {
 // Group posts from the same DOM batch into one storage write and one redraw.
 let scheduled = false;
 function flushSoon({ state, save }) {
@@ -2330,7 +2415,7 @@ return { addFilterLog, renderLogs };
 })();
 
 // src/timeline/dom.js
-const _m30 = (() => {
+const _m31 = (() => {
 const { accountKey } = _m3;
 
 function ownTextNode(article) {
@@ -2384,14 +2469,14 @@ return { ownTextNode, hasChineseBody, getAuthor, postInfo };
 })();
 
 // src/timeline/controller.js
-const _m24 = (() => {
-const { createEarlyFilter } = _m20;
+const _m25 = (() => {
+const { createEarlyFilter } = _m21;
 const { accountKey } = _m3;
-const { warn } = _m5;
-const { note } = _m8;
-const { createEngine } = _m25;
-const { addFilterLog } = _m29;
-const { hasChineseBody, getAuthor, postInfo } = _m30;
+const { warn } = _m4;
+const { note } = _m9;
+const { createEngine } = _m26;
+const { addFilterLog } = _m30;
+const { hasChineseBody, getAuthor, postInfo } = _m31;
 
 function createTimeline(app) {
   const { state } = app.store;
@@ -2653,12 +2738,13 @@ return { createTimeline };
 })();
 
 // src/core/config.js
-const _m32 = (() => {
+const _m33 = (() => {
 const { norm, accountKey, download } = _m3;
-const { DEFAULTS, prefs09, advanced, advancedNumbers } = _m15;
-const { validTargets, groupTargets, readTargets, defaultCrypto, defaultFollow, legacyTargets } = _m16;
-const { validSnapshot } = _m13;
-const { registrationDefaults, validRegistration } = _m17;
+const { DEFAULTS, prefs09, advanced, advancedNumbers } = _m16;
+const { validTargets, groupTargets, readTargets, defaultCrypto, defaultFollow, legacyTargets } = _m17;
+const { validSnapshot } = _m14;
+const { registrationDefaults, validRegistration } = _m18;
+const { readBoardStats } = _m8;
 
 const configType='x-timeline-filter';
 const scopeNames={zhBlue:'中文正文 · 蓝V',blue:'全部蓝V',all:'全部账号'};
@@ -2668,10 +2754,11 @@ function exportConfig(dock, state, snapshot) {
   const settings=Object.fromEntries(configKeys.map(k=>[k,state.settings[k]]));
   const day=new Date().toISOString().slice(0,10);
   download('x-timeline-filter-config-'+day+'.json',{
-    type:configType,format:4,version:'2.3.0',exportedAt:new Date().toISOString(),
+    type:configType,format:4,version:'2.4.0',exportedAt:new Date().toISOString(),
     settings,dock,cryptoTargets:state.cryptoTargets,followBaitTargets:state.followBaitTargets,
     cryptoTerms:state.cryptoTerms,followBaitTerms:state.followBaitTerms,
     groups:state.groups,whitelist:state.whitelist,following:snapshot,accounts:state.accounts,
+    boardStats:state.boardStats,
     lastSuccessfulUpdate:state.lastSuccessfulUpdate,lastXbangdanUpdate:state.lastXbangdanUpdate
   });
 }
@@ -2754,14 +2841,16 @@ function parseConfig(text) {
   if(following!==null)requireValid(validSnapshot(following),'关注名单');
   return {dock,following,values:{settings,groups,whitelist,accounts,cryptoTargets,followBaitTargets,cryptoTerms:terms(data.cryptoTerms),
     followBaitTerms:terms(data.followBaitTerms),lastSuccessfulUpdate:stamp(data.lastSuccessfulUpdate),
-    lastXbangdanUpdate:stamp(data.lastXbangdanUpdate),rank041:true}};
+    lastXbangdanUpdate:stamp(data.lastXbangdanUpdate),rank041:true,
+    boardStats:readBoardStats(data.boardStats),lastUpdateResult:'',lastXbangdanResult:'',
+    lastUpdateAdded:data.boardStats?.xbluev?.added || 0}};
 }
 
 return { exportConfig, parseConfig, scopeNames, rateWarning };
 })();
 
 // src/ui/theme.js
-const _m33 = (() => {
+const _m34 = (() => {
 function createTheme(state) {
   // Prefer X's rendered canvas (including its dim palette), then the browser preference.
   function pageTheme(){
@@ -2797,10 +2886,10 @@ return { createTheme };
 })();
 
 // src/ui/keywords.js
-const _m34 = (() => {
+const _m35 = (() => {
 const { $, norm, parseTerms, download } = _m3;
-const { bind } = _m8;
-const { fieldNames, groupTargets, readTargets } = _m16;
+const { bind } = _m9;
+const { fieldNames, groupTargets, readTargets } = _m17;
 
 function createEditor(mark) {
   const fieldsOf=card=>[...card.querySelectorAll('[data-field]:checked')].map(el=>el.value);
@@ -2925,9 +3014,9 @@ return { createEditor };
 })();
 
 // src/ui/dock.js
-const _m35 = (() => {
+const _m36 = (() => {
 const { $ } = _m3;
-const { warn } = _m5;
+const { warn } = _m4;
 
 const dockKey='xtf_dock_v5';
 function wireDock(button,panel,state){
@@ -3029,9 +3118,9 @@ return { dockKey, wireDock };
 })();
 
 // src/ui/resources.js
-const _m36 = (() => {
+const _m37 = (() => {
 const { $ } = _m3;
-const { bind, note } = _m8;
+const { bind, note } = _m9;
 
 function resourcesMarkup() {
   const tile = (id,label) => '<div><strong id="xtf-m-'+id+'">0</strong><small>'+label+'</small></div>';
@@ -3054,7 +3143,7 @@ function resourcesMarkup() {
       ${line('traffic','主页正文量（估算）')}
       ${line('errors','主页失败 / 其中 429')}
       ${line('partial','主页资料不足')}
-      ${line('boards','发帖榜请求 / 回帖榜任务')}
+      ${line('boards','发帖榜请求 / 评论榜请求')}
       ${line('followApiRequests','官方关注 API 请求')}
     </div>
     <small id="xtf-m-hint"></small>
@@ -3092,7 +3181,7 @@ function createResources(app) {
     set('pending',app.queue.profileQueue.length+' / '+n('cancelled'));
     set('traffic',(n('profileBytes')/1024).toFixed(1)+' KiB');
     set('errors',n('failed')+' / '+n('limited'));
-    set('boards',n('boardRequests')+' / '+n('boardJobs'));
+    set('boards',n('boardRequests')+' / '+n('replyRequests'));
     set('followApiRequests',n('followApiRequests'));
     $('m-followApiRequests').parentElement.hidden=!n('followApiRequests');
     set('hint',!opts.enabled ? '过滤已关闭。' : !opts.reuseTimeline ? '复用已关闭，可在高级设置中开启。'
@@ -3114,10 +3203,10 @@ return { resourcesMarkup, createResources };
 })();
 
 // src/ui/registration.js
-const _m37 = (() => {
+const _m38 = (() => {
 const { $ } = _m3;
-const { note } = _m8;
-const { registrationModes, validRegistration } = _m17;
+const { note } = _m9;
+const { registrationModes, validRegistration } = _m18;
 
 function registrationMarkup(toggle) {
   const options = Object.entries(registrationModes).map(([value,label]) =>
@@ -3198,21 +3287,22 @@ return { registrationMarkup, syncRegistration, fillRegistration, readRegistratio
 })();
 
 // src/ui/panel.js
-const _m31 = (() => {
+const _m32 = (() => {
 const { $, parseTerms, download } = _m3;
-const { setAlertPrefs, primeAudio, chime, listenAudio, errors } = _m5;
-const { KEY, advanced, advancedNumbers, prefs09 } = _m15;
-const { scopeNames, rateWarning, exportConfig, parseConfig } = _m32;
-const { note, bind, clearNote } = _m8;
-const { createTheme } = _m33;
-const { createEditor } = _m34;
-const { dockKey, wireDock } = _m35;
-const { currentUser } = _m9;
-const { followKey, pendingKey } = _m13;
-const { renderLogs } = _m29;
-const { createResources, resourcesMarkup } = _m36;
-const { registrationLabel } = _m17;
-const { registrationMarkup, syncRegistration, fillRegistration, readRegistration } = _m37;
+const { setAlertPrefs, primeAudio, chime, listenAudio, errors } = _m4;
+const { writeBoardState, advanced, advancedNumbers, prefs09 } = _m16;
+const { scopeNames, rateWarning, exportConfig, parseConfig } = _m33;
+const { note, bind, clearNote } = _m9;
+const { createTheme } = _m34;
+const { createEditor } = _m35;
+const { dockKey, wireDock } = _m36;
+const { currentUser } = _m10;
+const { followKey, pendingKey } = _m14;
+const { renderLogs } = _m30;
+const { createResources, resourcesMarkup } = _m37;
+const { registrationLabel } = _m18;
+const { registrationMarkup, syncRegistration, fillRegistration, readRegistration } = _m38;
+const { boards, schedule } = _m8;
 
 function createUI(app) {
   const { state, save } = app.store;
@@ -3226,8 +3316,21 @@ function createUI(app) {
     if(!$('count'))return;
     $('count').textContent=Object.keys(state.accounts).length+' 人';
     const fmt=t=>t?new Date(t).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'尚未更新';
-    $('last').textContent=fmt(state.lastSuccessfulUpdate);
-    $('last-x').textContent=fmt(state.lastXbangdanUpdate);
+    for (const [source,spec] of Object.entries(boards)) {
+      const { hours, next, hold } = schedule(state,source);
+      const stats = state.boardStats[source];
+      const active = state.settings[spec.enabled];
+      const last = state[spec.stamp];
+      const pending = app.boards.progress[source];
+      const when = !active ? '已关闭' : hold>Date.now() ? '暂停至 '+fmt(hold)
+        : next>Date.now() ? '下次 '+fmt(next) : '等待更新';
+      const result = state[spec.result] || (stats ? (stats.count < stats.limit ? '部分成功' : '成功')+
+        ' · '+stats.count+'/'+stats.limit+' 人 · 新增 '+stats.added : '');
+      $(source+'-result').textContent = pending || result || (last ? '已更新' : '尚未更新');
+      const rate = stats ? '新增率 '+Number((100*stats.added/stats.count).toFixed(2))+'% · ' : '';
+      $(source+'-plan').textContent = '累计 '+(stats?.runs || 0)+' 次 · '+rate+hours+' 小时'+'\n'+when;
+      $(source==='xbluev' ? 'last' : 'last-x').textContent = last ? '上次成功 '+fmt(last) : '';
+    }
     whiteStats();showBudget();renderResources();
     $('group-count').textContent=(state.groups.length+2)+' 组';
     $('profile-stat').textContent=state.settings.blueVRateEnabled?scopeNames[state.settings.rateScope]:'关闭';
@@ -3249,6 +3352,11 @@ function createUI(app) {
       </details>`;
     const toggle=(key,text)=>`<label class="xtf-line"><span>${text}</span><input type="checkbox" role="switch" id="xtf-${key}"></label>`;
     const number=(key,text,min,max)=>`<label class="xtf-line"><span>${text}</span><input id="xtf-${key}" type="number" min="${min}" max="${max}" step="1"></label>`;
+    const boardInfo=(source,id)=>`
+      <div class="xtf-board">
+        <div class="xtf-row"><b>${boards[source].name}</b><small id="xtf-${id}"></small></div>
+        <small id="xtf-${source}-result"></small><small id="xtf-${source}-plan"></small>
+      </div>`;
     const radio=(name,value,text)=>`<label class="xtf-radio"><input type="radio" name="xtf-${name}" value="${value}">${text}</label>`;
     panel.innerHTML=`
       <header id="xtf-header"><div id="xtf-drag" title="拖动标题或图标，松手贴边"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M6 12h12M10 18h4"/></svg>时间线过滤</div>
@@ -3270,15 +3378,15 @@ function createUI(app) {
           ${toggle('list','xbluev · 发帖榜')}
           ${toggle('xbangdan','X榜单 · 昨日评论榜')}
           ${toggle('manual','手动导入的账号')}
-          ${number('topn','xbluev 抓取人数',50,5000)}
-          ${number('xbangdan-topn','X榜单抓取人数',1,5000)}
-          <small>抓取人数用于下次更新，不会删除已累计的账号。</small>
-          ${number('hours','更新间隔（小时）',1,168)}
+          ${number('topn','xbluev 抓取上限',50,5000)}
+          ${number('xbangdan-topn','X榜单抓取上限',1,5000)}
+          ${number('hours','基础间隔（小时）',1,168)}
+          <small>两榜静默更新，每次请求随机多等 0～10 秒。有效账号按页保存，未满上限也保留。</small>
+          <small>首轮后，新增率低于 5% 就延长一档，达到 10% 就缩短一档。每档翻倍，最长 7 天。</small>
           <div class="xtf-actions"><button id="xtf-update">立即更新</button><button id="xtf-import">导入名单</button><button id="xtf-export">导出名单</button></div>
           <input hidden id="xtf-file" type="file" accept=".json,.txt">
           <small>JSON 按来源合并，TXT 每行一个 @用户名。</small>
-          <small class="xtf-row">xbluev 上次成功<span id="xtf-last"></span></small>
-          <small class="xtf-row">X榜单上次成功<span id="xtf-last-x"></span></small>
+          ${boardInfo('xbluev','last')}${boardInfo('xbangdan','last-x')}
         `)}
         ${section('profile','发帖量屏蔽','profile-stat','M12 3l8 3v6q0 5-8 9-8-4-8-9V6z M8 12l3 3 5-6',`
           ${toggle('rate','启用发帖量屏蔽')}
@@ -3495,7 +3603,7 @@ function createUI(app) {
       GM_setValue(dockKey,dock);
       try{
         if(importFollow)GM_setValue(followKey(actor),following);
-        GM_setValue(KEY,next);
+        writeBoardState(next);
       }catch(err){
         GM_setValue(dockKey,previousDock);
         if(importFollow)GM_setValue(followKey(actor),snapshot);
@@ -3503,7 +3611,7 @@ function createUI(app) {
       }
       if(importFollow)app.following.replaceSnapshot(following);
       app.store.revision++;
-      Object.assign(state,values);app.syncCapture();commitLimits();
+      Object.assign(state,values,{boardToken:next.boardToken});app.syncCapture();commitLimits();
       dirty=false;
       fillSettings();
       docking.restore(dock);
@@ -3565,7 +3673,7 @@ return { createUI };
 })();
 
 // src/ui/panel.css
-const _m38 = (() => {
+const _m39 = (() => {
 const css = `
 #xtf-panel,#xtf-logo-button{position:fixed;z-index:99999;color:#e7e9ea;background:#000;
   border:1px solid #2f3336;border-radius:20px;box-shadow:0 8px 38px #0008,0 0 14px #ffffff14;
@@ -3598,6 +3706,10 @@ const css = `
 #xtf-panel small{display:block}
 #xtf-panel small.xtf-row{display:flex;padding-top:5px}
 #xtf-panel summary small{margin-left:auto;white-space:nowrap}
+#xtf-panel .xtf-board{border-top:1px solid #8899a644;margin-top:10px;padding-top:9px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#xtf-panel .xtf-board small{white-space:pre-line}
+#xtf-panel .xtf-board b{font-size:13px;font-weight:650}
+#xtf-panel .xtf-board .xtf-row{margin-bottom:2px;flex-wrap:wrap;gap:3px}
 #xtf-panel .xtf-body{padding:0 12px 13px}
 #xtf-panel .xtf-edit{padding:0 10px 10px}
 #xtf-panel .xtf-group{border-radius:11px;background:#050607}
@@ -3739,23 +3851,21 @@ return { css };
 
 // src/main.js
 (() => {
-const { runRankWorker } = _m2;
-const { createRankings } = _m4;
-const { prepareFollowWorker, launchFollowWorker, currentUser } = _m9;
-const { createFollowing } = _m13;
+const { createRankings } = _m2;
+const { prepareFollowWorker, launchFollowWorker, currentUser } = _m10;
+const { createFollowing } = _m14;
 const { $ } = _m3;
-const { openStore } = _m15;
-const { readErrors, warn } = _m5;
-const { createMetrics } = _m18;
-const { observeResponses } = _m19;
-const { createCache } = _m21;
-const { createQueue } = _m22;
-const { createTimeline } = _m24;
-const { createUI } = _m31;
-const { css } = _m38;
+const { openStore } = _m16;
+const { readErrors, warn } = _m4;
+const { createMetrics } = _m19;
+const { observeResponses } = _m20;
+const { createCache } = _m22;
+const { createQueue } = _m23;
+const { createTimeline } = _m25;
+const { createUI } = _m32;
+const { css } = _m39;
 
 function main(popupReader) {
-  if (location.hostname === 'xbangdan.com') return runRankWorker();
   readErrors();
   const store = openStore();
   if (!store) return;

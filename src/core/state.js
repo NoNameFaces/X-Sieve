@@ -1,8 +1,20 @@
 import { warn, setAlertPrefs } from "./alerts.js";
 import { validTargets, defaultCrypto, defaultFollow, legacyTargets, groupTargets } from "../rules/keywords.js";
 import { registrationDefaults, validRegistration } from "../rules/registration.js";
+import { readBoardStats } from "../sources/schedule.js";
 
 const KEY = 'xtf_v1_state';
+const boardTokenKey = 'xtf_boards_revision';
+const boardKeys = ['accounts','boardStats','boardHold','lastSuccessfulUpdate','lastXbangdanUpdate',
+  'lastUpdateAdded','lastUpdateResult','lastXbangdanResult','boardToken','rank041'];
+
+// A long paginated refresh can overlap log/cache saves in other X tabs.
+// Publish a small change marker so they don't write an old list over a new page.
+function writeBoardState(data) {
+  data.boardToken = crypto.randomUUID();
+  GM_setValue(KEY,data);
+  GM_setValue(boardTokenKey,data.boardToken);
+}
 const advanced={
   queueDepth:25,windowMinutes:30,windowLimit:50,minGapSeconds:12,
   profileCacheHours:72,cooldownMinutes:60,pauseProfiles:false
@@ -100,8 +112,32 @@ function openStore() {
     if (!(until > Date.now())) delete state.profileFailCache[key];
   }
 
-  const save = () => {try{const data={...state};delete data._updating;GM_setValue(KEY,data);return true}catch(e){warn('写入失败，当前修改仅在本页生效',e);return false}};
-  return { state, save, revision: 0 };
+  try { state.boardStats = readBoardStats(state.boardStats); }
+  catch { state.boardStats = {}; }
+  state.boardHold = { ...state.boardHold };
+  function syncBoards() {
+    const token = GM_getValue(boardTokenKey,null);
+    if (!token || token === state.boardToken) return false;
+    const latest = GM_getValue(KEY,null);
+    if (!latest?.accounts || latest.boardToken !== token) return false;
+    for (const key of boardKeys) state[key] = latest[key];
+    state.accounts = Object.assign(Object.create(null),latest.accounts);
+    return true;
+  }
+  function save(boardsChanged = false) {
+    try {
+      if (boardsChanged) writeBoardState(state);
+      else {
+        syncBoards();
+        GM_setValue(KEY,state);
+      }
+      return true;
+    } catch (e) {
+      warn('写入失败，当前修改仅在本页生效',e);
+      return false;
+    }
+  }
+  return { state, save, syncBoards, revision: 0 };
 }
 
-export { KEY, advanced, advancedNumbers, prefs09, DEFAULTS, openStore };
+export { KEY, writeBoardState, advanced, advancedNumbers, prefs09, DEFAULTS, openStore };

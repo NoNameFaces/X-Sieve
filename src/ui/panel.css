@@ -29,6 +29,10 @@
 #xtf-panel small{display:block}
 #xtf-panel small.xtf-row{display:flex;padding-top:5px}
 #xtf-panel summary small{margin-left:auto;white-space:nowrap}
+#xtf-panel .xtf-board{border-top:1px solid #8899a644;margin-top:10px;padding-top:9px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#xtf-panel .xtf-board small{white-space:pre-line}
+#xtf-panel .xtf-board b{font-size:13px;font-weight:650}
+#xtf-panel .xtf-board .xtf-row{margin-bottom:2px;flex-wrap:wrap;gap:3px}
 #xtf-panel .xtf-body{padding:0 12px 13px}
 #xtf-panel .xtf-edit{padding:0 10px 10px}
 #xtf-panel .xtf-group{border-radius:11px;background:#050607}

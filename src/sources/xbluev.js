@@ -8,6 +8,17 @@ function parseBoardPage(html) {
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const text = (doc.body?.innerText || doc.body?.textContent || '').replace(/\s+/g, ' ');
   const found = new Map();
+  // Prefer the dedicated rank, handle and delta fields. Names may contain
+  // another @handle, and the fan change on the same row also starts with +.
+  for (const row of doc.querySelectorAll('li.bp-row')) {
+    const handle = row.querySelector('.bp-id small')?.textContent.trim().match(/^@(\w{1,15})$/)?.[1];
+    const rank = Number(row.querySelector('.bp-rank')?.textContent.trim().replace(/,/g,''));
+    const delta = row.querySelector('.bp-val')?.textContent.replace(/[\s,]/g,'').match(/^\+?(\d+)条$/);
+    if (!handle || !Number.isSafeInteger(rank) || rank < 1 || !delta) continue;
+    const key = handle.toLowerCase();
+    if (!found.has(key)) found.set(key, { username:handle, rank, dailyPosts:Number(delta[1]), source:'xbluev' });
+  }
+  if (found.size) return [...found.values()];
   const re = /(?:^|\s)(\d{1,5})\s+\d{1,5}\s+(.{1,100}?)\s+@([A-Za-z0-9_]{1,15})\s+总帖数.{0,100}?\+([\d,]+)\s*条/g;
   let m;
   while ((m = re.exec(text))) {

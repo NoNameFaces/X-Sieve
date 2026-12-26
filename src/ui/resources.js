@@ -22,7 +22,7 @@ function resourcesMarkup() {
       ${line('traffic','主页正文量（估算）')}
       ${line('errors','主页失败 / 其中 429')}
       ${line('partial','主页资料不足')}
-      ${line('boards','发帖榜请求 / 回帖榜任务')}
+      ${line('boards','发帖榜请求 / 评论榜请求')}
       ${line('followApiRequests','官方关注 API 请求')}
     </div>
     <small id="xtf-m-hint"></small>
@@ -60,7 +60,7 @@ function createResources(app) {
     set('pending',app.queue.profileQueue.length+' / '+n('cancelled'));
     set('traffic',(n('profileBytes')/1024).toFixed(1)+' KiB');
     set('errors',n('failed')+' / '+n('limited'));
-    set('boards',n('boardRequests')+' / '+n('boardJobs'));
+    set('boards',n('boardRequests')+' / '+n('replyRequests'));
     set('followApiRequests',n('followApiRequests'));
     $('m-followApiRequests').parentElement.hidden=!n('followApiRequests');
     set('hint',!opts.enabled ? '过滤已关闭。' : !opts.reuseTimeline ? '复用已关闭，可在高级设置中开启。'

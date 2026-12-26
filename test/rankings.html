@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>X-Sieve · 离线榜单测试</title>
+<style>
+  body {font:15px/1.6 system-ui; background:#f3f5fa; margin:32px}
+  #report {display:block; white-space:pre-wrap; max-width:450px}
+</style>
+<h1>X-Sieve · 离线榜单测试</h1>
+<output id="report">正在检查真实安装脚本…</output>
+<script>
+  // All GM calls stay in this page. No X login or remote board traffic.
+  const store = {xtf_v1_state:{rank041:true,settings:{pauseProfiles:true,theme:'light'}}};
+  const requests = [];
+  let popups = 0;
+  window.GM_getValue = (key,value)=>structuredClone(store[key] ?? value);
+  window.GM_setValue = (key,value)=>{store[key]=structuredClone(value);};
+  window.GM_addStyle = css=>{const el=document.createElement('style');el.textContent=css;document.head.append(el);};
+  window.GM_openInTab = ()=>{popups++;throw Error('unexpected tab');};
+  window.GM_xmlhttpRequest = o=>{
+    const url = new URL(o.url);
+    requests.push(url.pathname+url.search);
+    if (url.hostname==='xbangdan.com' && url.pathname==='/accounts/data.json') {
+      return o.onload({status:200,response:JSON.stringify({
+        cols:['reply_t','reply_d','h'],rows:[[900,3,'u0'],[0,77,'Hello'],[0,null,'unknown'],[0,2,'HELLO']]
+      })});
+    }
+    if (url.hostname!=='xbluev.com') throw Error('unexpected host');
+    if (url.searchParams.get('page')==='2') return o.ontimeout();
+    const rows=Array.from({length:50},(_,i)=>
+      '<li class="bp-row"><span class="bp-rank">'+(i+1)+'</span> '+
+      '<span class="bp-id"><a>昵称 @skip</a><small>@u'+i+'</small></span> '+
+      '<span class="bp-ex">总帖数 5555 涨粉 +27</span> '+
+      '<span class="bp-val up"><b>+1,234</b><small>条</small></span></li>');
+    o.onload({status:200,response:'<ol class="bp-list">'+rows.join('')+'</ol>'});
+  };
+  const originalRandom=Math.random;
+  Math.random=()=>0.01; // keep all network delays short and deterministic
+</script>
+<script src="../x-timeline-filter.user.js"></script>
+<script>
+  const report=document.getElementById('report');
+  const started=Date.now();
+  let run=1;
+  const check=setInterval(()=>{
+    try{
+      if (Date.now()-started>15000) throw Error('test timeout');
+      const button=document.getElementById('xtf-update');
+      if (!button || button.disabled || !requests.length) return;
+      const state=store.xtf_v1_state;
+      const {xbluev:blue,xbangdan:reply}=state.boardStats;
+      const expect=(value,msg)=>{if(!value)throw Error(msg);};
+      expect(popups===0 && requests.length===run*3,'network or extra tab');
+      expect(blue.runs===run && blue.count===50 && reply.runs===run && reply.count===2,'invalid counts');
+      expect(Object.keys(state.accounts).length===51 && !state.accounts.skip,'deduplication');
+      expect(state.accounts.u0.xbluev.dailyPosts===1234 && state.accounts.u0.xbangdan.replies===3,'column mixup');
+      expect(state.accounts.hello.xbangdan.rank===1 && !state.accounts.unknown,'yesterday sorting');
+      expect(state.lastUpdateResult.includes('部分成功') && state.lastUpdateResult.includes('超时'),'timeout');
+      if (run===1) {
+        expect(blue.added===49 && reply.added===2,'global added count');
+        document.getElementById('xtf-accounts').open=true;
+        run++;
+        button.click();
+        return;
+      }
+      expect(blue.added===0 && reply.added===0,'duplicate increments');
+      expect(blue.step===1 && reply.step===1,'twice the base interval');
+      expect(document.getElementById('xtf-xbluev-plan').textContent.includes('24 小时'),'interval display');
+      report.textContent='PASS · 2 轮 · 6 次模拟请求 · 0 个新标签页\n51 个唯一账号，第二轮新增 0，间隔从 12 小时增至 24 小时。';
+    }catch(e){report.textContent='FAIL · '+e.message+'\n'+requests.join('\n');}
+    clearInterval(check);
+    Math.random=originalRandom;
+  },50);
+</script>
+</html>

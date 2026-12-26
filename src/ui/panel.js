@@ -1,6 +1,6 @@
 import { $, parseTerms, download } from "../core/util.js";
 import { setAlertPrefs, primeAudio, chime, listenAudio, errors } from "../core/alerts.js";
-import { KEY, advanced, advancedNumbers, prefs09 } from "../core/state.js";
+import { writeBoardState, advanced, advancedNumbers, prefs09 } from "../core/state.js";
 import { scopeNames, rateWarning, exportConfig, parseConfig } from "../core/config.js";
 import { note, bind, clearNote } from "./base.js";
 import { createTheme } from "./theme.js";
@@ -12,6 +12,7 @@ import { renderLogs } from "../timeline/logs.js";
 import { createResources, resourcesMarkup } from "./resources.js";
 import { registrationLabel } from "../rules/registration.js";
 import { registrationMarkup, syncRegistration, fillRegistration, readRegistration } from "./registration.js";
+import { boards, schedule } from "../sources/schedule.js";
 
 function createUI(app) {
   const { state, save } = app.store;
@@ -25,8 +26,21 @@ function createUI(app) {
     if(!$('count'))return;
     $('count').textContent=Object.keys(state.accounts).length+' 人';
     const fmt=t=>t?new Date(t).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'尚未更新';
-    $('last').textContent=fmt(state.lastSuccessfulUpdate);
-    $('last-x').textContent=fmt(state.lastXbangdanUpdate);
+    for (const [source,spec] of Object.entries(boards)) {
+      const { hours, next, hold } = schedule(state,source);
+      const stats = state.boardStats[source];
+      const active = state.settings[spec.enabled];
+      const last = state[spec.stamp];
+      const pending = app.boards.progress[source];
+      const when = !active ? '已关闭' : hold>Date.now() ? '暂停至 '+fmt(hold)
+        : next>Date.now() ? '下次 '+fmt(next) : '等待更新';
+      const result = state[spec.result] || (stats ? (stats.count < stats.limit ? '部分成功' : '成功')+
+        ' · '+stats.count+'/'+stats.limit+' 人 · 新增 '+stats.added : '');
+      $(source+'-result').textContent = pending || result || (last ? '已更新' : '尚未更新');
+      const rate = stats ? '新增率 '+Number((100*stats.added/stats.count).toFixed(2))+'% · ' : '';
+      $(source+'-plan').textContent = '累计 '+(stats?.runs || 0)+' 次 · '+rate+hours+' 小时'+'\n'+when;
+      $(source==='xbluev' ? 'last' : 'last-x').textContent = last ? '上次成功 '+fmt(last) : '';
+    }
     whiteStats();showBudget();renderResources();
     $('group-count').textContent=(state.groups.length+2)+' 组';
     $('profile-stat').textContent=state.settings.blueVRateEnabled?scopeNames[state.settings.rateScope]:'关闭';
@@ -48,6 +62,11 @@ function createUI(app) {
       </details>`;
     const toggle=(key,text)=>`<label class="xtf-line"><span>${text}</span><input type="checkbox" role="switch" id="xtf-${key}"></label>`;
     const number=(key,text,min,max)=>`<label class="xtf-line"><span>${text}</span><input id="xtf-${key}" type="number" min="${min}" max="${max}" step="1"></label>`;
+    const boardInfo=(source,id)=>`
+      <div class="xtf-board">
+        <div class="xtf-row"><b>${boards[source].name}</b><small id="xtf-${id}"></small></div>
+        <small id="xtf-${source}-result"></small><small id="xtf-${source}-plan"></small>
+      </div>`;
     const radio=(name,value,text)=>`<label class="xtf-radio"><input type="radio" name="xtf-${name}" value="${value}">${text}</label>`;
     panel.innerHTML=`
       <header id="xtf-header"><div id="xtf-drag" title="拖动标题或图标，松手贴边"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M6 12h12M10 18h4"/></svg>时间线过滤</div>
@@ -69,15 +88,15 @@ function createUI(app) {
           ${toggle('list','xbluev · 发帖榜')}
           ${toggle('xbangdan','X榜单 · 昨日评论榜')}
           ${toggle('manual','手动导入的账号')}
-          ${number('topn','xbluev 抓取人数',50,5000)}
-          ${number('xbangdan-topn','X榜单抓取人数',1,5000)}
-          <small>抓取人数用于下次更新，不会删除已累计的账号。</small>
-          ${number('hours','更新间隔（小时）',1,168)}
+          ${number('topn','xbluev 抓取上限',50,5000)}
+          ${number('xbangdan-topn','X榜单抓取上限',1,5000)}
+          ${number('hours','基础间隔（小时）',1,168)}
+          <small>两榜静默更新，每次请求随机多等 0～10 秒。有效账号按页保存，未满上限也保留。</small>
+          <small>首轮后，新增率低于 5% 就延长一档，达到 10% 就缩短一档。每档翻倍，最长 7 天。</small>
           <div class="xtf-actions"><button id="xtf-update">立即更新</button><button id="xtf-import">导入名单</button><button id="xtf-export">导出名单</button></div>
           <input hidden id="xtf-file" type="file" accept=".json,.txt">
           <small>JSON 按来源合并，TXT 每行一个 @用户名。</small>
-          <small class="xtf-row">xbluev 上次成功<span id="xtf-last"></span></small>
-          <small class="xtf-row">X榜单上次成功<span id="xtf-last-x"></span></small>
+          ${boardInfo('xbluev','last')}${boardInfo('xbangdan','last-x')}
         `)}
         ${section('profile','发帖量屏蔽','profile-stat','M12 3l8 3v6q0 5-8 9-8-4-8-9V6z M8 12l3 3 5-6',`
           ${toggle('rate','启用发帖量屏蔽')}
@@ -294,7 +313,7 @@ function createUI(app) {
       GM_setValue(dockKey,dock);
       try{
         if(importFollow)GM_setValue(followKey(actor),following);
-        GM_setValue(KEY,next);
+        writeBoardState(next);
       }catch(err){
         GM_setValue(dockKey,previousDock);
         if(importFollow)GM_setValue(followKey(actor),snapshot);
@@ -302,7 +321,7 @@ function createUI(app) {
       }
       if(importFollow)app.following.replaceSnapshot(following);
       app.store.revision++;
-      Object.assign(state,values);app.syncCapture();commitLimits();
+      Object.assign(state,values,{boardToken:next.boardToken});app.syncCapture();commitLimits();
       dirty=false;
       fillSettings();
       docking.restore(dock);
